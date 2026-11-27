@@ -50,6 +50,7 @@ Add a local stdio server and start a new chat:
     "servers": {
       "python-repl": {
         "type": "local",
+        "protocol": "2026-07-28",
         "command": ["python", "-m", "python_repl_mcp.server"],
         "environment": {
           "PYTHON_REPL_MCP_WORKDIR": "D:/work/my-project"
@@ -205,7 +206,11 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
 
 ## Verification receipt
 
-- `python -m pytest -q`: 100 passed
+- `python -m pytest -q`: 101 passed
 - Ruff check/format, Pyright strict, Mypy strict: green
 - Installed shared-Python smoke: `41+1 -> 42`, then `x+2 -> 43`
+- OpenCode 2.4.2 host smoke: `python-repl` connected and `repl_execute`
+  returned `42`, then `43` in the same kernel; no shell/Jupyter used
+- OpenCode local MCP entries must set `"protocol": "2026-07-28"` (SDK 2.3.0
+  advertises that protocol; without it OpenCode rejects the initialize handshake)
 - Release tag: `v0.1.1`

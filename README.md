@@ -45,6 +45,7 @@ MCP over stdin/stdout only. Verified against OpenCode v2.4.2's
     "servers": {
       "python-repl": {
         "type": "local",
+        "protocol": "2026-07-28",
         "command": ["python-repl-mcp"],
         "environment": {
           "PYTHON_REPL_MCP_WORKDIR": "D:/work/my-project"
