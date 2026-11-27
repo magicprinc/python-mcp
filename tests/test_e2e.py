@@ -1,0 +1,683 @@
+"""E-series: real MCP stdio, real Windows processes, no mocks."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import json
+import os
+from pathlib import Path
+
+import psutil
+import pytest
+from mcp.types import CallToolResult
+
+from conftest import (
+    SESSION_KEY,
+    call,
+    connect,
+    error_code,
+    execute,
+    launcher_processes,
+    process_alive,
+    process_create_time,
+    server_process,
+    structured,
+    wait_dead,
+    wait_until,
+)
+
+pytestmark = pytest.mark.anyio
+
+
+def decode(result: CallToolResult) -> object:
+    payload = structured(result)
+    assert payload["ok"] is True, payload
+    return ast.literal_eval(str(payload["result"]))
+
+
+def failed(result: CallToolResult, code: str) -> dict[str, object]:
+    payload = structured(result)
+    assert payload["ok"] is False
+    assert result.is_error is False, "execution reports must not be tool errors"
+    actual = error_code(result)
+    assert actual == code, f"expected {code}, got {actual}: {payload.get('error')!r}"
+    return payload
+
+
+async def test_e01_tools_routing_and_isolation(workdir: Path, chat_id: str) -> None:
+    (workdir / "fixture_mod.py").write_text('MARKER = "fixture-marker"\n', encoding="utf-8")
+    async with connect(workdir) as session:
+        tools = await session.list_tools()
+        assert [tool.name for tool in tools.tools] == [
+            "repl_execute",
+            "repl_run_file",
+            "repl_reset",
+            "repl_stop",
+        ]
+        for tool in tools.tools:
+            properties = (tool.input_schema or {}).get("properties") or {}
+            assert "chat" not in properties
+            assert "session" not in properties
+
+        chat_a, chat_b = chat_id, f"{chat_id}-b"
+        first = await execute(
+            session,
+            chat_a,
+            "import os, sys\nsys.path.insert(0, os.getcwd())\nimport fixture_mod\nx = 41",
+        )
+        assert structured(first)["ok"] is True
+        assert structured(first)["fresh_kernel"] is True
+
+        pid_a = decode(await execute(session, chat_a, "(x, os.getpid(), fixture_mod.MARKER)"))
+        assert pid_a[0] == 41
+        assert pid_a[2] == "fixture-marker"
+
+        assert structured(await execute(session, chat_b, "import os\nx = 'b'"))["ok"] is True
+        pid_b = decode(await execute(session, chat_b, "(x, os.getpid())"))
+        assert pid_b == ("b", pid_b[1])
+        assert pid_b[1] != pid_a[1], "each chat must own a separate worker"
+
+        reused = await execute(session, chat_a, "(x, os.getpid())")
+        assert decode(reused) == (41, pid_a[1])
+        assert structured(reused)["fresh_kernel"] is False
+
+        for meta in (None, {}, {SESSION_KEY: 5}, {SESSION_KEY: ""}):
+            if meta is None:
+                result = await call(session, "repl_execute", None, code="x = 999")
+            else:
+                result = await session.call_tool("repl_execute", {"code": "x = 999"}, meta=meta)
+                assert isinstance(result, CallToolResult)
+            assert result.is_error is True
+            assert error_code(result) == "MissingSession"
+
+        # A conflicting argument either fails validation or cannot retarget B.
+        conflict = await session.call_tool(
+            "repl_execute",
+            {"code": "x = 999", "chat": chat_b},
+            meta={SESSION_KEY: chat_a},
+        )
+        assert isinstance(conflict, CallToolResult)
+        targeted = decode(await execute(session, chat_a, "(x, os.getpid())"))
+        assert targeted[1] == pid_a[1], "a conflicting argument must not retarget another chat"
+        assert targeted[0] in (41, 999), "either rejected or executed in its own chat"
+        assert decode(await execute(session, chat_b, "x")) == "b"
+
+        stopped = await call(session, "repl_stop", "never-existed")
+        assert structured(stopped)["ok"] is True
+        assert decode(await execute(session, chat_a, "os.getpid()")) == pid_a[1]
+
+
+async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: str) -> None:
+    ready = workdir / "holding.ready"
+    async with connect(workdir) as session:
+        server = server_process()
+        chat_a, chat_b = chat_id, f"{chat_id}-b"
+        assert structured(await execute(session, chat_a, "import os, time\nmarker = 'keep'"))["ok"] is True
+        old_pid = int(decode(await execute(session, chat_a, "os.getpid()")))
+        old_created = process_create_time(old_pid)
+        assert structured(await execute(session, chat_b, "marker = 'b-keep'"))["ok"] is True
+        b_pid = int(decode(await execute(session, chat_b, "import os\nos.getpid()")))
+        await wait_until(lambda: len(launcher_processes(server.pid)) == 2, message="two worker trees")
+
+        holding = asyncio.create_task(
+            execute(
+                session,
+                chat_a,
+                f'open({str(ready)!r}, "w").write("1")\nprint("holding", flush=True)\ntime.sleep(60)',
+            )
+        )
+        await wait_until(ready.exists, message="cell A1 to start")
+        before_launchers = {(process.pid, process.create_time()) for process in launcher_processes(server.pid)}
+        reset = await call(session, "repl_reset", chat_a)
+        assert structured(reset)["ok"] is True
+        after_launchers = {(process.pid, process.create_time()) for process in launcher_processes(server.pid)}
+        assert len(after_launchers) == 2
+        assert len(before_launchers & after_launchers) == 1, (
+            "reset must acknowledge a ready replacement, not the old tree"
+        )
+
+        held = await holding
+        failed(held, "Stopped")
+        assert "stdout" in structured(held)
+
+        await wait_dead(old_pid, old_created)
+        after = await execute(session, chat_a, "import os\n('marker' in dir(), os.getpid())")
+        assert structured(after)["fresh_kernel"] is True
+        assert decode(after)[0] is False and decode(after)[1] != old_pid
+
+        assert decode(await execute(session, chat_b, "(marker, os.getpid())")) == ("b-keep", b_pid)
+
+        a_pid_after_reset = int(decode(await execute(session, chat_a, "import os" + chr(10) + "os.getpid()")))
+        # Stop interrupts a held cell, terminates the descendant, and replaces nothing.
+        ready.unlink()
+        child_pid_file = workdir / "child.pid"
+        stop_cell = (
+            "import subprocess, sys, time\n"
+            f'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+            f'open({str(child_pid_file)!r}, "w").write(str(child.pid))\n'
+            f'open({str(ready)!r}, "w").write("1")\n'
+            "time.sleep(60)"
+        )
+        holding = asyncio.create_task(execute(session, chat_a, stop_cell))
+        await wait_until(lambda: ready.exists() and child_pid_file.exists(), message="stop cell to start")
+        child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+        child_created = process_create_time(child_pid)
+        worker_pid = int(decode(await call(session, "repl_execute", chat_b, code="os.getpid()")))
+        assert worker_pid == b_pid
+
+        # The stop call itself must be issued while the cell is held.
+        stop_result = await call(session, "repl_stop", chat_a)
+        assert structured(stop_result)["ok"] is True
+        failed(await holding, "Stopped")
+        await wait_dead(child_pid, child_created)
+        await wait_dead(a_pid_after_reset)
+        await wait_until(lambda: len(launcher_processes(server.pid)) == 1, message="stop to leave only chat B")
+        assert len(launcher_processes(server.pid)) == 1
+        again = await call(session, "repl_stop", chat_a)
+        assert structured(again)["ok"] is True
+
+        fresh = await execute(session, chat_a, "import os\n('marker' in dir(), os.getpid())")
+        assert structured(fresh)["fresh_kernel"] is True
+        assert decode(fresh)[0] is False
+        assert decode(fresh)[1] != old_pid
+        await wait_until(lambda: len(launcher_processes(server.pid)) == 2, message="the explicit restart tree")
+
+        assert decode(await execute(session, chat_b, "(marker, os.getpid())")) == ("b-keep", b_pid)
+
+
+async def test_e04_timeout_terminates_tree_and_reports_partial_output(workdir: Path, chat_id: str) -> None:
+    async with connect(workdir) as session:
+        chat_a, chat_b = chat_id, f"{chat_id}-b"
+        assert structured(await execute(session, chat_b, "value = 'b'"))["ok"] is True
+        a_pid = int(decode(await execute(session, chat_a, "import os\nos.getpid()")))
+        a_created = process_create_time(a_pid)
+
+        child_ready = workdir / "child.ready"
+        child_code = f"import pathlib, time; pathlib.Path({str(child_ready)!r}).write_text('ok'); time.sleep(60)"
+        code = (
+            "import subprocess, sys, time\n"
+            'print("out-marker", flush=True)\n'
+            'sys.stderr.write("err-marker\\n"); sys.stderr.flush()\n'
+            f'child = subprocess.Popen([sys.executable, "-c", {child_code!r}])\n'
+            "print(child.pid, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        task = asyncio.create_task(execute(session, chat_a, code, timeout_seconds=2.0))
+        await wait_until(child_ready.exists, message="child to acknowledge readiness")
+        payload = failed(await task, "Timeout")
+        assert "out-marker" in str(payload["stdout"])
+        assert "err-marker" in str(payload["stderr"])
+        assert payload["capture_complete"] is True
+        child_pid = int(str(payload["stdout"]).split()[-1])
+        child_created = process_create_time(child_pid) if child_pid else None
+
+        await wait_dead(child_pid, child_created)
+        await wait_dead(a_pid, a_created)
+
+        assert decode(await execute(session, chat_b, "value")) == "b"
+        fresh = await execute(session, chat_a, "1")
+        assert structured(fresh)["ok"] is True and structured(fresh)["fresh_kernel"] is True
+
+
+async def test_e05_worker_death_is_isolated_and_recovered(workdir: Path, chat_id: str) -> None:
+    async with connect(workdir) as session:
+        chat_a, chat_b = chat_id, f"{chat_id}-b"
+        assert structured(await execute(session, chat_b, "kept = 'b'"))["ok"] is True
+
+        death = await execute(
+            session,
+            chat_a,
+            "import os\nprint('before-death', flush=True)\nos._exit(7)",
+        )
+        payload = failed(death, "WorkerDied")
+        assert "before-death" in str(payload["stdout"])
+        assert decode(await execute(session, chat_b, "kept")) == "b"
+
+        recovered = await execute(session, chat_a, "40 + 2")
+        assert structured(recovered)["fresh_kernel"] is True
+        assert structured(recovered)["result"] == "42"
+
+        idle = await execute(session, chat_a, "import threading, os, time")
+        assert structured(idle)["ok"] is True
+        idle_pid = int(decode(await execute(session, chat_a, "os.getpid()")))
+        idle_created = process_create_time(idle_pid)
+        assert (
+            structured(
+                await execute(
+                    session,
+                    chat_a,
+                    "threading.Thread(target=lambda: (time.sleep(0.3), os._exit(3))).start()",
+                )
+            )["ok"]
+            is True
+        )
+        await wait_dead(idle_pid, idle_created)
+        await asyncio.sleep(0.1)
+
+        after_idle = await execute(session, chat_a, "import os\nos.getpid()")
+        assert structured(after_idle)["fresh_kernel"] is True
+        assert int(decode(after_idle)) != idle_pid
+        assert decode(await execute(session, chat_b, "kept")) == "b"
+
+
+async def test_e06_streams_capture_limits_and_late_writers(workdir: Path, chat_id: str) -> None:
+    async with connect(workdir) as session:
+        chat = chat_id
+        code = (
+            "import os, sys\n"
+            'print("py-out", flush=True)\n'
+            'sys.stderr.write("py-err\\n"); sys.stderr.flush()\n'
+            'os.write(1, b"native-out\\n")\n'
+            'os.write(2, b"native-err\\n")\n'
+            'sys.stdout.buffer.write(b"bad:\\xff\\n"); sys.stdout.flush()\n'
+            'print(\'{"type":"ready"}\', flush=True)\n'
+        )
+        payload = structured(await execute(session, chat, code))
+        assert payload["ok"] is True
+        stdout, stderr = str(payload["stdout"]), str(payload["stderr"])
+        assert "py-out" in stdout and "native-out" in stdout
+        assert "\ufffd" in stdout, "invalid UTF-8 must be replaced, not fatal"
+        assert '{"type":"ready"}' in stdout, "protocol-looking text stays capture data"
+        assert "py-err" in stderr and "native-err" in stderr
+        assert payload["truncated"] is False
+
+        native_child = structured(
+            await execute(
+                session,
+                chat,
+                'import subprocess, sys\nsubprocess.run([sys.executable, "-c", "print(\'child-out\')"], check=True)',
+            )
+        )
+        assert native_child["ok"] is True
+        assert "child-out" in str(native_child["stdout"]), "native child stdout must be captured"
+
+        exact = structured(
+            await execute(session, chat, 'import sys; sys.stdout.write("a" * 16384); sys.stdout.flush()')
+        )
+        assert exact["truncated"] is False
+        assert len(str(exact["stdout"])) == 16384
+
+        over = structured(await execute(session, chat, 'import sys; sys.stdout.write("a" * 16385); sys.stdout.flush()'))
+        assert over["truncated"] is True
+        assert len(str(over["stdout"])) == 16384
+
+        huge = structured(
+            await execute(session, chat, 'import sys; sys.stdout.write("b" * (256 * 1024)); sys.stdout.flush()')
+        )
+        assert huge["truncated"] is True
+        assert len(str(huge["stdout"])) == 16384
+
+        # A late child write must not bleed into the next cell or its snapshot.
+        release = workdir / "late.release"
+        ack = workdir / "late.ack"
+        cell2_ready = workdir / "cell2.ready"
+        child_code = (
+            "import os, time, pathlib\n"
+            f"release = {str(release)!r}\n"
+            "deadline = time.time() + 10\n"
+            "while not os.path.exists(release):\n"
+            "    if time.time() > deadline:\n"
+            "        raise SystemExit('no release')\n"
+            "    time.sleep(0.01)\n"
+            "print('late-child', flush=True)\n"
+            f"pathlib.Path({str(ack)!r}).write_text('ok', encoding='utf-8')\n"
+        )
+        first = structured(
+            await execute(
+                session,
+                chat,
+                "import subprocess, sys\n"
+                f'subprocess.Popen([sys.executable, "-c", {child_code!r}])\n'
+                'print("cell1", flush=True)',
+            )
+        )
+        assert first["ok"] is True and "cell1" in str(first["stdout"])
+        cell2_code = (
+            f"open({str(cell2_ready)!r}, 'w').write('ok')\n"
+            "import os, time\n"
+            "deadline = time.time() + 10\n"
+            f"while not os.path.exists({str(ack)!r}):\n"
+            "    if time.time() > deadline:\n"
+            "        raise RuntimeError('no late ack')\n"
+            "    time.sleep(0.01)\n"
+            'print("cell2", flush=True)'
+        )
+        second_task = asyncio.create_task(execute(session, chat, cell2_code))
+        await wait_until(cell2_ready.exists, message="cell2 capture redirection")
+        release.write_text("1", encoding="utf-8")
+        second = structured(await asyncio.wait_for(second_task, 20))
+        assert second["ok"] is True and "cell2" in str(second["stdout"])
+        assert "late-child" not in str(first["stdout"])
+        assert "late-child" not in str(second["stdout"])
+
+        eof = failed(await execute(session, chat, 'input("prompt")'), "ExecutionError")
+        assert eof["error"]["type"] == "EOFError"  # type: ignore[index]
+        assert structured(await execute(session, chat, "6 * 7"))["result"] == "42"
+
+
+async def test_e07_bounds_workdir_imports_and_schema(workdir: Path, chat_id: str) -> None:
+    fixtures = workdir / "fixtures"
+    fixtures.mkdir()
+    (fixtures / "quiet_fixture.py").write_text("MARKER = 'fixture-marker'" + chr(10), encoding="utf-8")
+    async with connect(workdir, extra_paths=[fixtures]) as session:
+        tool = next(tool for tool in (await session.list_tools()).tools if tool.name == "repl_execute")
+        schema = tool.output_schema or {}
+        assert "ok" in (schema.get("properties") or {})
+
+        cwd = await execute(session, chat_id, "import os" + chr(10) + "os.path.normcase(os.getcwd())")
+        assert str(decode(cwd)) == os.path.normcase(str(workdir))
+
+        empty = await session.call_tool("repl_execute", {"code": ""}, meta={SESSION_KEY: chat_id})
+        assert isinstance(empty, CallToolResult) and empty.is_error is True
+        for bad_timeout in (0, -1, 601):
+            refused = await session.call_tool(
+                "repl_execute",
+                {"code": "value = 1", "timeout_seconds": bad_timeout},
+                meta={SESSION_KEY: chat_id},
+            )
+            assert isinstance(refused, CallToolResult) and refused.is_error is True
+        assert decode(await execute(session, chat_id, "'value' in dir()")) is False
+
+        syntax = failed(await execute(session, chat_id, "if True print(1)"), "ExecutionError")
+        assert syntax["error"]["type"] == "SyntaxError"  # type: ignore[index]
+        assert "<cell>" in str(syntax["error"]["traceback"])  # type: ignore[index]
+        assert syntax["error"]["line"] == 1  # type: ignore[index]
+        assert syntax["error"]["context"] == "if True print(1)"  # type: ignore[index]
+
+        runtime = failed(
+            await execute(session, chat_id, "def f():" + chr(10) + "    return 1 / 0" + chr(10) + "f()"),
+            "ExecutionError",
+        )
+        assert runtime["error"]["type"] == "ZeroDivisionError"  # type: ignore[index]
+        assert "<cell>" in str(runtime["error"]["traceback"])  # type: ignore[index]
+        assert "worker.py" not in str(runtime["error"]["traceback"])  # type: ignore[index]
+
+        ok = structured(await execute(session, chat_id, "1 + 1"))
+        assert ok["ok"] is True and ok["result"] == "2"
+
+        # External import path and an enabled user site, without writing the real user site.
+        imported = await execute(session, chat_id, "import quiet_fixture" + chr(10) + "quiet_fixture.MARKER")
+        assert structured(imported)["ok"] is True
+        assert decode(imported) == "fixture-marker"
+        site_state = await execute(
+            session,
+            chat_id,
+            "import site, sys" + chr(10) + "(site.ENABLE_USER_SITE, site.getusersitepackages() in sys.path)",
+        )
+        assert decode(site_state) == (True, True)
+        user_import = await execute(
+            session,
+            chat_id,
+            "import pytest, site"
+            + chr(10)
+            + "(pytest.__file__, str(pytest.__file__).startswith(site.getusersitepackages()))",
+        )
+        assert decode(user_import)[1] is True, "a real user-site module must import"
+
+
+async def test_e07_noisy_worker_startup_fails_closed(workdir: Path, tmp_path: Path, chat_id: str) -> None:
+    noise = tmp_path / "noise"
+    noise.mkdir()
+    (noise / "sitecustomize.py").write_text(
+        'import sys\nif "python_repl_mcp.worker" in sys.orig_argv:\n    print("noise-before-ready", flush=True)\n',
+        encoding="utf-8",
+    )
+    async with connect(workdir, extra_paths=[noise]) as session:
+        result = await execute(session, chat_id, "1")
+        assert result.is_error is True
+        assert error_code(result) == "StartupFailed"
+        # A fresh attempt must fail closed again rather than hang or leak a worker.
+        again = await execute(session, chat_id, "1")
+        assert again.is_error is True
+        assert error_code(again) == "StartupFailed"
+
+
+async def test_e02_held_cell_ordering_and_independent_chat(workdir: Path, chat_id: str) -> None:
+    ready, release = workdir / "queue.ready", workdir / "queue.release"
+    async with connect(workdir) as session:
+        chat_a, chat_b = chat_id, f"{chat_id}-b"
+        assert structured(await execute(session, chat_a, "import os, time\nshared = []"))["ok"] is True
+        assert structured(await execute(session, chat_b, "import os\nkept = 'b'"))["ok"] is True
+
+        held = asyncio.create_task(
+            execute(
+                session,
+                chat_a,
+                f'open({str(ready)!r}, "w").write("1")\n'
+                "shared.append('a1-first')\n"
+                f"while not os.path.exists({str(release)!r}):\n"
+                "    time.sleep(0.01)\n"
+                "shared.append('a1-second')",
+            )
+        )
+        await wait_until(ready.exists, message="A1 to reach the held cell")
+        queued = asyncio.create_task(execute(session, chat_a, "shared.append('a2')"))
+
+        assert decode(await execute(session, chat_b, "(kept, os.getpid())"))[0] == "b"
+        release.write_text("1", encoding="utf-8")
+        assert structured(await asyncio.wait_for(held, 20))["ok"] is True
+        assert structured(await asyncio.wait_for(queued, 20))["ok"] is True
+
+        order = await execute(session, chat_a, "shared")
+        assert decode(order) == ["a1-first", "a1-second", "a2"]
+
+
+async def test_e08_exception_keeps_worker_and_state(workdir: Path, chat_id: str) -> None:
+    async with connect(workdir) as session:
+        chat_a, chat_b = chat_id, f"{chat_id}-b"
+        assert structured(await execute(session, chat_a, "import os\nsaved = 123"))["ok"] is True
+        pid = int(decode(await execute(session, chat_a, "os.getpid()")))
+        assert structured(await execute(session, chat_b, "import os\nsaved = 'b'"))["ok"] is True
+
+        payload = failed(await execute(session, chat_a, "1 / 0"), "ExecutionError")
+        assert payload["error"]["type"] == "ZeroDivisionError"  # type: ignore[index]
+        assert "<cell>" in str(payload["error"]["traceback"])  # type: ignore[index]
+        assert "worker.py" not in str(payload["error"]["traceback"])  # type: ignore[index]
+
+        survivor = await execute(session, chat_a, "(saved, os.getpid())")
+        assert decode(survivor) == (123, pid)
+        assert structured(survivor)["fresh_kernel"] is False
+
+        binding = await execute(
+            session,
+            chat_a,
+            'globals().update({"_repl_result_0": 7})' + chr(10) + "42",
+        )
+        assert structured(binding)["ok"] is True and structured(binding)["result"] == "42"
+        assert decode(await execute(session, chat_a, "_repl_result_0")) == 7
+        assert decode(await execute(session, chat_b, "saved")) == "b"
+
+
+async def test_i04_idle_death_with_inherited_protocol_writer(workdir: Path, tmp_path: Path, chat_id: str) -> None:
+    holder_file = workdir / "holder.pid"
+    holder_env = {"REPL_HOLDER_PID": str(holder_file)}
+    noise = tmp_path / "holder"
+    noise.mkdir()
+    (noise / "sitecustomize.py").write_text(
+        "import os, pathlib, subprocess, sys"
+        + chr(10)
+        + 'if "python_repl_mcp.worker" in sys.orig_argv:'
+        + chr(10)
+        + '    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=1)'
+        + chr(10)
+        + '    pathlib.Path(os.environ["REPL_HOLDER_PID"]).write_text(str(child.pid))'
+        + chr(10),
+        encoding="utf-8",
+    )
+    holder_pid: int | None = None
+    try:
+        async with connect(workdir, extra_paths=[noise], extra_env=holder_env) as session:
+            chat_a, chat_b = chat_id, f"{chat_id}-b"
+            assert structured(await execute(session, chat_b, "kept = 'b'"))["ok"] is True
+            assert structured(await execute(session, chat_a, "import os, threading, time"))["ok"] is True
+            worker_pid = int(decode(await execute(session, chat_a, "os.getpid()")))
+            await wait_until(holder_file.exists, message="holder to inherit the protocol pipe")
+            holder_pid = int(holder_file.read_text(encoding="utf-8"))
+            assert holder_pid != worker_pid
+
+            assert (
+                structured(
+                    await execute(
+                        session,
+                        chat_a,
+                        "threading.Thread(target=lambda: (time.sleep(0.3), os._exit(3))).start()",
+                    )
+                )["ok"]
+                is True
+            )
+            await wait_dead(worker_pid)
+            assert process_alive(holder_pid), "the writer must still hold the protocol pipe"
+
+            started = asyncio.get_running_loop().time()
+            fresh = await execute(session, chat_a, "import os" + chr(10) + "os.getpid()")
+            elapsed = asyncio.get_running_loop().time() - started
+            assert structured(fresh)["fresh_kernel"] is True
+            assert elapsed < 5.0, "direct exit must be detected despite an inherited writer"
+            assert int(decode(fresh)) != worker_pid
+            await wait_dead(holder_pid)
+            assert decode(await execute(session, chat_b, "kept")) == "b"
+    finally:
+        if holder_pid is not None and process_alive(holder_pid):
+            with contextlib.suppress(Exception):
+                psutil.Process(holder_pid).kill()
+
+
+async def test_e09_run_file_atlawire_offline_workflow(workdir: Path, chat_id: str) -> None:
+    script = workdir / "atlawire_workflow.py"
+    script.write_text(
+        "import json"
+        + chr(10)
+        + "import atlawire"
+        + chr(10)
+        + "issues = ["
+        + chr(10)
+        + '    {"key": "TEST-1", "fields": {"summary": "First issue", '
+        + '"status": {"name": "Open"}, "labels": ["a"]}},'
+        + chr(10)
+        + '    {"key": "TEST-2", "fields": {"summary": "Second issue", '
+        + '"status": {"name": "Done"}, "labels": ["b"]}},'
+        + chr(10)
+        + "]"
+        + chr(10)
+        + "compact = [atlawire.compact(issue) for issue in issues]"
+        + chr(10)
+        + 'open_issues = [issue for issue in compact if issue["fields"]["status"]["name"] == "Open"]'
+        + chr(10)
+        + "markdown = atlawire.jira_issue_to_md(open_issues[0])"
+        + chr(10)
+        + 'summary = {"open": [issue["key"] for issue in open_issues], '
+        + '"markdown": "# TEST-1: First issue" in markdown}'
+        + chr(10)
+        + "print(json.dumps(summary, sort_keys=True))"
+        + chr(10),
+        encoding="utf-8",
+    )
+    async with connect(workdir) as session:
+        result = await call(session, "repl_run_file", chat_id, file_path="atlawire_workflow.py")
+        payload = structured(result)
+        assert payload["ok"] is True, payload
+        assert str(payload["file"]).endswith("atlawire_workflow.py")
+        assert json.loads(str(payload["stdout"])) == {"markdown": True, "open": ["TEST-1"]}
+        state = await execute(session, chat_id, "compact[1]['key']")
+        assert decode(state) == "TEST-2"
+        assert structured(state)["fresh_kernel"] is False
+
+
+async def test_e10_run_file_writes_plot_to_disk(workdir: Path, chat_id: str) -> None:
+    script = workdir / "plot.py"
+    script.write_text(
+        "import matplotlib"
+        + chr(10)
+        + "matplotlib.use('Agg')"
+        + chr(10)
+        + "import matplotlib.pyplot as plt"
+        + chr(10)
+        + "from pathlib import Path"
+        + chr(10)
+        + "out = Path(__file__).with_name('plot.png')"
+        + chr(10)
+        + "fig, ax = plt.subplots()"
+        + chr(10)
+        + "ax.plot([0, 1, 2], [0, 1, 4])"
+        + chr(10)
+        + "fig.savefig(out, dpi=80)"
+        + chr(10)
+        + "print(out)"
+        + chr(10),
+        encoding="utf-8",
+    )
+    async with connect(workdir) as session:
+        result = await call(session, "repl_run_file", chat_id, file_path="plot.py")
+        payload = structured(result)
+        assert payload["ok"] is True, payload
+        output = workdir / "plot.png"
+        assert output.exists()
+        assert output.read_bytes()[:8] == bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10])
+
+        pid = int(decode(await execute(session, chat_id, "import os" + chr(10) + "os.getpid()")))
+        assert pid > 0
+
+
+async def test_run_file_errors_args_and_traceback(workdir: Path, chat_id: str) -> None:
+    (workdir / "hello.py").write_text(
+        "import json, sys"
+        + chr(10)
+        + "x = 42"
+        + chr(10)
+        + "print(json.dumps(sys.argv))"
+        + chr(10)
+        + "print(__file__)"
+        + chr(10),
+        encoding="utf-8",
+    )
+    (workdir / "bad.py").write_bytes(bytes([0xFF, 0xFE]))
+    (workdir / "broken.py").write_text("raise RuntimeError('file boom')" + chr(10), encoding="utf-8")
+    (workdir / "slow.py").write_text("import time" + chr(10) + "time.sleep(60)" + chr(10), encoding="utf-8")
+    (workdir / "bom.py").write_bytes(bytes([0xEF, 0xBB, 0xBF]) + b"print('bom-ok')" + bytes([10]))
+    (workdir / "huge.py").write_text("a" * (2 * 1024 * 1024 + 100), encoding="utf-8")
+    async with connect(workdir) as session:
+        server = server_process()
+        ok = await call(session, "repl_run_file", chat_id, file_path="hello.py", args=["a", "b"])
+        payload = structured(ok)
+        assert payload["ok"] is True
+        assert json.loads(str(payload["stdout"]).splitlines()[0]) == [
+            str(workdir / "hello.py"),
+            "a",
+            "b",
+        ]
+        assert decode(await execute(session, chat_id, "x")) == 42
+
+        many = await call(
+            session,
+            "repl_run_file",
+            chat_id,
+            file_path="hello.py",
+            args=[str(index) for index in range(64)],
+        )
+        many_args = json.loads(str(structured(many)["stdout"]).splitlines()[0])
+        assert structured(many)["ok"] is True and len(many_args) == 65
+
+        bom = await call(session, "repl_run_file", chat_id, file_path="bom.py")
+        assert structured(bom)["ok"] is True
+        assert "bom-ok" in str(structured(bom)["stdout"])
+
+        missing = await call(session, "repl_run_file", chat_id, file_path="missing.py")
+        assert missing.is_error is True and error_code(missing) == "FileError"
+        invalid = await call(session, "repl_run_file", chat_id, file_path="bad.py")
+        assert invalid.is_error is True and error_code(invalid) == "FileError"
+
+        before_huge = len(launcher_processes(server.pid))
+        oversized = await call(session, "repl_run_file", f"{chat_id}-oversize", file_path="huge.py")
+        assert oversized.is_error is True and error_code(oversized) == "FileError"
+        assert len(launcher_processes(server.pid)) == before_huge, "an oversized file must start no worker"
+
+        broken = await call(session, "repl_run_file", chat_id, file_path="broken.py")
+        broken_payload = failed(broken, "ExecutionError")
+        assert broken_payload["error"]["type"] == "RuntimeError"  # type: ignore[index]
+        assert "broken.py" in str(broken_payload["error"]["traceback"])  # type: ignore[index]
+
+        timed = await call(session, "repl_run_file", chat_id, file_path="slow.py", timeout_seconds=0.5)
+        assert failed(timed, "Timeout")["capture_complete"] is True
+        assert decode(await execute(session, chat_id, "1 + 1")) == 2

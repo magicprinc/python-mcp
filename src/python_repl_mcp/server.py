@@ -1,0 +1,261 @@
+"""MCP surface: three tools, session routing and result shaping.
+
+The chat identity comes only from the per-call ``_meta`` payload.  It is an
+opaque dictionary key, never a path, a schema field or a diagnostic value.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Annotated, Final, cast
+
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import CallToolResult, TextContent
+from pydantic import BaseModel, Field
+
+from python_repl_mcp import __version__
+from python_repl_mcp.config import Config, load_config
+from python_repl_mcp.errors import MissingSession, ReplError
+from python_repl_mcp.kernel import ExecuteOutcome
+from python_repl_mcp.protocol import MAX_CODE_CHARS
+from python_repl_mcp.service import ReplService
+
+SESSION_META_KEY: Final = "ai.opencode/sessionID"
+MAX_SESSION_ID_CHARS: Final = 512
+DEFAULT_TIMEOUT_SECONDS: Final = 30.0
+MAX_TIMEOUT_SECONDS: Final = 600.0
+
+
+class ErrorInfo(BaseModel):
+    """Compact failure details; never contains code or raw protocol frames."""
+
+    code: str
+    message: str
+    type: str | None = None
+    traceback: str | None = None
+    line: int | None = None
+    offset: int | None = None
+    context: str | None = None
+
+
+class ResultModel(BaseModel):
+    """Structured tool result shared by execution and lifecycle calls."""
+
+    ok: bool
+    file: str | None = None
+    stdout: str = ""
+    stderr: str = ""
+    result: str | None = None
+    truncated: bool = False
+    capture_complete: bool = True
+    fresh_kernel: bool = False
+    error: ErrorInfo | None = None
+
+
+def _service(ctx: Context) -> ReplService:
+    return cast(ReplService, ctx.request_context.lifespan_context)
+
+
+def _session_id(ctx: Context) -> str:
+    meta = ctx.request_context.meta
+    value = meta.get(SESSION_META_KEY) if meta else None
+    if not isinstance(value, str) or not value or len(value) > MAX_SESSION_ID_CHARS:
+        raise MissingSession(f"missing or invalid {SESSION_META_KEY!r} metadata")
+    return value
+
+
+def _render(model: ResultModel) -> str:
+    parts: list[str] = []
+    if model.error is not None:
+        location = ""
+        if model.error.line is not None:
+            location = f" (line {model.error.line}"
+            if model.error.offset is not None:
+                location += f", offset {model.error.offset}"
+            location += ")"
+        parts.append(f"{model.error.code}: {model.error.message}{location}")
+        if model.error.traceback:
+            parts.append(model.error.traceback)
+    else:
+        parts.append("ok" if model.ok else "failed")
+    if model.stdout:
+        parts.append(f"stdout:\n{model.stdout}")
+    if model.stderr:
+        parts.append(f"stderr:\n{model.stderr}")
+    if model.result is not None:
+        parts.append(f"result: {model.result}")
+    if model.file is not None:
+        parts.append(f"file: {model.file}")
+    if model.truncated:
+        parts.append("[output truncated]")
+    if not model.capture_complete:
+        parts.append("[capture incomplete]")
+    return "\n".join(parts)
+
+
+def _result(model: ResultModel, *, is_error: bool) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=_render(model))],
+        structured_content=model.model_dump(mode="json", exclude_none=True),
+        is_error=is_error,
+    )
+
+
+def _tool_error(exc: ReplError) -> CallToolResult:
+    return _result(
+        ResultModel(ok=False, error=ErrorInfo(code=exc.code, message=exc.message)),
+        is_error=True,
+    )
+
+
+def _execution_result(outcome: ExecuteOutcome) -> CallToolResult:
+    error = None
+    if outcome.error_code is not None:
+        error = ErrorInfo(
+            code=outcome.error_code,
+            message=outcome.error_message or outcome.error_code,
+            type=outcome.error_type,
+            traceback=outcome.error_traceback,
+            line=outcome.error_line,
+            offset=outcome.error_offset,
+            context=outcome.error_context,
+        )
+    return _result(
+        ResultModel(
+            ok=outcome.ok,
+            file=outcome.file,
+            stdout=outcome.stdout,
+            stderr=outcome.stderr,
+            result=outcome.result,
+            truncated=outcome.truncated,
+            capture_complete=outcome.capture_complete,
+            fresh_kernel=outcome.fresh_kernel,
+            error=error,
+        ),
+        is_error=False,
+    )
+
+
+def create_server(config: Config | None = None) -> MCPServer:
+    """Build the MCP server; ``config`` is a test seam, production loads it lazily."""
+
+    @asynccontextmanager
+    async def lifespan(_server: MCPServer) -> AsyncGenerator[ReplService]:
+        service = ReplService(config if config is not None else load_config())
+        try:
+            yield service
+        finally:
+            await service.close()
+
+    server: MCPServer = MCPServer(
+        name="python-repl-mcp",
+        version=__version__,
+        lifespan=lifespan,
+        instructions=(
+            "Runs complete Python cells in one persistent interpreter per chat. "
+            "State survives between calls; use repl_reset for a clean interpreter "
+            "and repl_stop to release it."
+        ),
+    )
+
+    @server.tool()
+    async def repl_execute(
+        code: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=MAX_CODE_CHARS,
+                description="Complete Python source for one cell; the final expression is returned.",
+            ),
+        ],
+        ctx: Context,
+        timeout_seconds: Annotated[
+            float,
+            Field(
+                default=DEFAULT_TIMEOUT_SECONDS,
+                gt=0,
+                le=MAX_TIMEOUT_SECONDS,
+                allow_inf_nan=False,
+                description="Wall-clock limit for this cell, in seconds.",
+            ),
+        ] = DEFAULT_TIMEOUT_SECONDS,
+    ) -> Annotated[CallToolResult, ResultModel]:
+        """Run one Python cell in this chat's persistent interpreter."""
+        try:
+            session_id = _session_id(ctx)
+            outcome = await _service(ctx).execute(session_id, code, timeout_seconds)
+        except ReplError as exc:
+            return _tool_error(exc)
+        return _execution_result(outcome)
+
+    @server.tool()
+    async def repl_run_file(
+        file_path: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=4_096,
+                description="Python file to run; relative paths resolve against the configured workdir.",
+            ),
+        ],
+        ctx: Context,
+        args: Annotated[
+            list[str],
+            Field(
+                max_length=64,
+                description="Arguments exposed to the script as sys.argv[1:].",
+            ),
+        ] = [],  # noqa: B006 - the SDK only reads this default
+        timeout_seconds: Annotated[
+            float,
+            Field(
+                default=DEFAULT_TIMEOUT_SECONDS,
+                gt=0,
+                le=MAX_TIMEOUT_SECONDS,
+                allow_inf_nan=False,
+                description="Wall-clock limit for this script, in seconds.",
+            ),
+        ] = DEFAULT_TIMEOUT_SECONDS,
+    ) -> Annotated[CallToolResult, ResultModel]:
+        """Run a Python file in this chat's persistent interpreter and namespace."""
+        try:
+            session_id = _session_id(ctx)
+            outcome = await _service(ctx).run_file(session_id, file_path, args, timeout_seconds)
+        except ReplError as exc:
+            return _tool_error(exc)
+        return _execution_result(outcome)
+
+    @server.tool()
+    async def repl_reset(ctx: Context) -> Annotated[CallToolResult, ResultModel]:
+        """Replace this chat's interpreter with a clean one that is ready before returning."""
+        try:
+            session_id = _session_id(ctx)
+            await _service(ctx).reset(session_id)
+        except ReplError as exc:
+            return _tool_error(exc)
+        return _result(ResultModel(ok=True), is_error=False)
+
+    @server.tool()
+    async def repl_stop(ctx: Context) -> Annotated[CallToolResult, ResultModel]:
+        """End this chat's interpreter without starting a replacement."""
+        try:
+            session_id = _session_id(ctx)
+            await _service(ctx).stop(session_id)
+        except ReplError as exc:
+            return _tool_error(exc)
+        return _result(ResultModel(ok=True), is_error=False)
+
+    return server
+
+
+server = create_server()
+
+
+def main() -> None:
+    asyncio.run(server.run_stdio_async())
+
+
+if __name__ == "__main__":
+    main()
