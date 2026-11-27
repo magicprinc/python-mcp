@@ -1,7 +1,7 @@
-# Agent handoff — python-repl-mcp 0.1.1
+# Agent handoff — python-repl-mcp 0.1.2
 
 Repository: <https://github.com/magicprinc/python-mcp>
-Release tag: `v0.1.1`
+Release tag: `v0.1.2`
 Local checkout on this machine: `D:\REPO\github\python-mcp`
 
 This is the note to give another **local** agent. It explains what the server
@@ -23,18 +23,18 @@ re-reading data every call would be wasteful.
 ```powershell
 git clone https://github.com/magicprinc/python-mcp.git
 cd python-mcp
-git checkout v0.1.1
+git checkout v0.1.2
 python -m pip install --user .
 python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
-Expected version: `0.1.1`.
+Expected version: `0.1.2`.
 
 If the agent runs on this same machine and `target/` is present, it can install
 the wheel instead:
 
 ```powershell
-python -m pip install --user .\target\0.1.1\python_repl_mcp-0.1.1-py3-none-any.whl
+python -m pip install --user .\target\0.1.2\python_repl_mcp-0.1.2-py3-none-any.whl
 ```
 
 Requirements: Windows 10/11, CPython 3.15+, `mcp==2.3.0`,
@@ -187,8 +187,8 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
 - Command Code and DSH work through `PYTHON_REPL_MCP_SESSION` or the
   per-process `"default"`; a shared server without unique env values shares one
   interpreter across chats.
-- A stop/reset cleanup-accounting failure can discard readable partial output
-  (`capture_9`); normal stop/reset is covered.
+- Stop/reset preserves readable partial output even when cleanup accounting fails
+  (`capture_9` fixed).
 - No callbacks/events, broker, or agent-to-agent messaging in this release.
 - Local trust only: cells can read/write the user's files and network. Do not
   run untrusted code or expose the server to untrusted users.
@@ -206,11 +206,11 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
 
 ## Verification receipt
 
-- `python -m pytest -q`: 101 passed
+- `python -m pytest -q`: 102 passed
 - Ruff check/format, Pyright strict, Mypy strict: green
 - Installed shared-Python smoke: `41+1 -> 42`, then `x+2 -> 43`
 - OpenCode 2.4.2 host smoke: `python-repl` connected and `repl_execute`
   returned `42`, then `43` in the same kernel; no shell/Jupyter used
 - OpenCode local MCP entries must set `"protocol": "2026-07-28"` (SDK 2.3.0
   advertises that protocol; without it OpenCode rejects the initialize handshake)
-- Release tag: `v0.1.1`
+- Release tag: `v0.1.2`

@@ -449,6 +449,52 @@ async def test_timeout_with_incomplete_capture_keeps_slot_and_reports(workdir: P
         await service.close()
 
 
+async def test_stop_keeps_readable_partial_output_when_accounting_fails(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = workdir / "partial.ready"
+    code = (
+        "import sys, time\n"
+        "print('OUT-MARK', flush=True)\n"
+        "print('ERR-MARK', file=sys.stderr, flush=True)\n"
+        f"open({str(ready)!r}, 'w').write('1')\n"
+        "time.sleep(60)\n"
+    )
+    service = await start_service(workdir, cleanup_timeout=1.0)
+    holding = None
+    kernel = None
+    original = Job.active_processes
+
+    def fail_accounting(_job: Job) -> int:
+        raise OSError("injected job accounting failure")
+
+    try:
+        await service.execute("a", "1", 10)
+        kernel = service._slots["a"].kernel
+        holding = asyncio.create_task(service.execute("a", code, 30))
+        await wait_until(ready.exists, message="held cell markers")
+
+        monkeypatch.setattr(Job, "active_processes", fail_accounting)
+        with pytest.raises(CleanupIncomplete):
+            await service.stop("a")
+
+        assert kernel._last_capture is not None
+        assert "OUT-MARK" in kernel._last_capture.stdout
+        assert "ERR-MARK" in kernel._last_capture.stderr
+        result = await asyncio.wait_for(holding, 20)
+        assert result.error_code == "Stopped"
+        assert "OUT-MARK" in result.stdout
+        assert "ERR-MARK" in result.stderr
+        assert result.capture_complete is False
+    finally:
+        monkeypatch.setattr(Job, "active_processes", original)
+        if holding is not None and not holding.done():
+            holding.cancel()
+            with contextlib.suppress(BaseException):
+                await holding
+        await service.close()
+
+
 async def test_pre_reset_waiter_is_stale_and_cannot_touch_the_replacement(workdir: Path) -> None:
     ready = workdir / "stale.ready"
     queued, proceed = asyncio.Event(), asyncio.Event()

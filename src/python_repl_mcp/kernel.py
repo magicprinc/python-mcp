@@ -487,11 +487,14 @@ class Kernel:
             # A completed rollback is rechecked against the native tree below.
             except Exception:  # nosec B110
                 pass
-        await self._confirm_exit()
-        self._release()
-        if self._cell_paths is not None and self._last_capture is None:
-            self._last_capture = self._read_capture(*self._cell_paths)
-        self.dispose()
+        try:
+            await self._confirm_exit()
+            self._release()
+        finally:
+            # Preserve readable spools even when cleanup accounting fails.
+            if self._cell_paths is not None and self._last_capture is None:
+                self._last_capture = self._read_capture(*self._cell_paths)
+            self.dispose()
         # Let the transport deliver connection_lost before the loop may end.
         await asyncio.sleep(0)
 
