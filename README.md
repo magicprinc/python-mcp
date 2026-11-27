@@ -4,6 +4,9 @@ A Windows MCP stdio server that keeps **one persistent CPython interpreter per
 OpenCode chat**. State, imports and helpers survive between tool calls; a chat
 that never executes starts nothing.
 
+For another agent, start with [HANDOFF.md](HANDOFF.md): install, OpenCode
+configuration, tool rules and known limits.
+
 ## Tools
 
 | Tool | Purpose |

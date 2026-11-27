@@ -1,0 +1,163 @@
+# Agent handoff — python-repl-mcp 0.1.0
+
+Repository: <https://github.com/magicprinc/python-mcp>
+Release tag: `v0.1.0`
+Local checkout on this machine: `D:\REPO\github\python-mcp`
+
+This is the note to give another **local** agent. It explains what the server
+does, how to install it, how to wire it into OpenCode, and how to use the tools.
+
+## What it is
+
+A stdio MCP server that keeps **one persistent CPython interpreter per OpenCode
+chat**. Imports, variables, open DuckDB/SQLite connections, pandas data and
+helpers survive between tool calls. A chat that never executes starts nothing.
+It is not a sandbox: cells run with the user's privileges.
+
+Use it for stateful Python work, data analysis, in-memory DuckDB/SQLite,
+matplotlib/plot scripts, and multi-step exploration where re-importing or
+re-reading data every call would be wasteful.
+
+## Install from this repository
+
+```powershell
+git clone https://github.com/magicprinc/python-mcp.git
+cd python-mcp
+git checkout v0.1.0
+python -m pip install --user .
+python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
+```
+
+Expected version: `0.1.0`.
+
+If the agent runs on this same machine and `target/` is present, it can install
+the wheel instead:
+
+```powershell
+python -m pip install --user .\target\0.1.0\python_repl_mcp-0.1.0-py3-none-any.whl
+```
+
+Requirements: Windows 10/11, CPython 3.15+, `mcp==2.3.0`,
+`pydantic>=2.14,<3`.
+
+## OpenCode configuration
+
+Add a local stdio server and start a new chat:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "python-repl": {
+        "type": "local",
+        "command": ["python", "-m", "python_repl_mcp.server"],
+        "environment": {
+          "PYTHON_REPL_MCP_WORKDIR": "D:/work/my-project"
+        }
+      }
+    }
+  }
+}
+```
+
+`PYTHON_REPL_MCP_WORKDIR` selects the working directory for executed cells.
+Do not add a `session` tool argument: the server uses
+`_meta["ai.opencode/sessionID"]` from each call.
+
+## Tools
+
+| Tool | Purpose |
+|---|---|
+| `repl_execute(code, timeout_seconds=30)` | Run one complete Python cell in the chat's persistent interpreter. Returns stdout/stderr, the final expression value, and a structured error. |
+| `repl_run_file(file_path, args=[], timeout_seconds=30)` | Run a `.py` file in the same namespace with `__file__`/`sys.argv`; bounded by the 2 MiB frame budget. |
+| `repl_reset()` | Replace the chat's interpreter with a clean one. |
+| `repl_stop()` | End the chat's interpreter without replacement. |
+
+## First smoke test
+
+```text
+repl_execute("x = 41; x + 1")   -> result 42
+repl_execute("x + 2")           -> result 43
+repl_reset()
+repl_execute("'clean'")         -> result 'clean'
+```
+
+`fresh_kernel` is true on the call that starts a new interpreter.
+
+## Usage rules
+
+1. Send a complete cell, not a fragment. Use real newlines for blocks.
+2. The final expression is returned as `result`; use `print()` for formatted
+   stdout.
+3. State persists. Do not re-import or reconnect unless needed.
+4. A timeout kills the worker and loses in-memory state. Do not retry
+   side-effecting cells automatically.
+5. `input()` and `getpass()` are not interactive. Ask the user in chat, then
+   pass values as arguments/literals or through `repl_run_file` args. Do not ask
+   the user to paste secrets into chat.
+6. `repl_reset` gives a clean namespace; `repl_stop` releases the slot.
+7. `is_error=true` means the tool failed; `is_error=false, ok=false` is a normal
+   Python execution report (exception/timeout/stopped).
+
+## Persistent database examples
+
+DuckDB, one connection across calls:
+
+```python
+import duckdb
+con = duckdb.connect()
+con.execute("CREATE TABLE t AS SELECT * FROM range(100) tbl(x)")
+```
+
+Later:
+
+```python
+con.execute("SELECT sum(x) FROM t").fetchone()[0]
+```
+
+SQLite, one connection across calls:
+
+```python
+import sqlite3
+s = sqlite3.connect(":memory:")
+s.execute("CREATE TABLE t(x)")
+s.execute("INSERT INTO t VALUES (41)")
+s.commit()
+```
+
+Later:
+
+```python
+s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
+```
+
+## Limits and known edges
+
+- 200,000 chars per `repl_execute` cell; 2 MiB private frame budget for
+  `repl_run_file`; 16,384 chars per captured stream; 16 chats per server.
+- No persistence across MCP server restarts.
+- Timeout/reset/stop discard in-memory state.
+- `0.1.0` is **OpenCode-only**: it requires OpenCode session metadata. Command
+  Code and DSH are not supported yet; they return `MissingSession`.
+- A stop/reset cleanup-accounting failure can discard readable partial output
+  (`capture_9`); normal stop/reset is covered.
+- No callbacks/events, broker, or agent-to-agent messaging in this release.
+- Local trust only: cells can read/write the user's files and network. Do not
+  run untrusted code or expose the server to untrusted users.
+
+## Troubleshooting
+
+- `MissingSession`: the host did not provide
+  `_meta["ai.opencode/sessionID"]`; use OpenCode for this release.
+- `python-repl-mcp` not found: use `python -m python_repl_mcp.server` as the
+  configured command.
+- Empty/odd result after `repl_execute`: call `repl_execute` again with a simple
+  expression, or `repl_reset()` for a clean interpreter.
+- Server diagnostics go to stderr; stdout is reserved for MCP JSON-RPC.
+
+## Verification receipt
+
+- `python -m pytest -q`: 100 passed
+- Ruff check/format, Pyright strict, Mypy strict: green
+- Installed shared-Python smoke: `41+1 -> 42`, then `x+2 -> 43`
+- Release commit: `955de39`; tag `v0.1.0`
