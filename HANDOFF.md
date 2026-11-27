@@ -1,7 +1,7 @@
-# Agent handoff — python-repl-mcp 0.1.0
+# Agent handoff — python-repl-mcp 0.1.1
 
 Repository: <https://github.com/magicprinc/python-mcp>
-Release tag: `v0.1.0`
+Release tag: `v0.1.1`
 Local checkout on this machine: `D:\REPO\github\python-mcp`
 
 This is the note to give another **local** agent. It explains what the server
@@ -23,18 +23,18 @@ re-reading data every call would be wasteful.
 ```powershell
 git clone https://github.com/magicprinc/python-mcp.git
 cd python-mcp
-git checkout v0.1.0
+git checkout v0.1.1
 python -m pip install --user .
 python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
-Expected version: `0.1.0`.
+Expected version: `0.1.1`.
 
 If the agent runs on this same machine and `target/` is present, it can install
 the wheel instead:
 
 ```powershell
-python -m pip install --user .\target\0.1.0\python_repl_mcp-0.1.0-py3-none-any.whl
+python -m pip install --user .\target\0.1.1\python_repl_mcp-0.1.1-py3-none-any.whl
 ```
 
 Requirements: Windows 10/11, CPython 3.15+, `mcp==2.3.0`,
@@ -61,8 +61,53 @@ Add a local stdio server and start a new chat:
 ```
 
 `PYTHON_REPL_MCP_WORKDIR` selects the working directory for executed cells.
-Do not add a `session` tool argument: the server uses
-`_meta["ai.opencode/sessionID"]` from each call.
+Do not add a `session` tool argument. The session key is resolved as:
+OpenCode `_meta["ai.opencode/sessionID"]` when present, then
+`PYTHON_REPL_MCP_SESSION`, then the per-process `"default"`.
+
+### Command Code
+
+Example `mcpServers` entry (adapt to the installed Command Code schema):
+
+```json
+{
+  "mcpServers": {
+    "python-repl": {
+      "transport": "stdio",
+      "enabled": true,
+      "command": "python",
+      "args": ["-m", "python_repl_mcp.server"],
+      "env": {
+        "PYTHON_REPL_MCP_WORKDIR": "D:/work/my-project",
+        "PYTHON_REPL_MCP_SESSION": "command-code-chat"
+      }
+    }
+  }
+}
+```
+
+### DSH
+
+Example `dsh-mcp-client` row:
+
+```yaml
+- insert:
+    - id: python-repl
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: python-repl
+        transport: stdio
+        command: python
+        args: ["-m", "python_repl_mcp.server"]
+        env:
+          PYTHON_REPL_MCP_WORKDIR: 'D:/work/my-project'
+          PYTHON_REPL_MCP_SESSION: 'dsh-chat'
+        cwd: 'D:/work/my-project'
+```
+
+Set a unique `PYTHON_REPL_MCP_SESSION` per chat, or run one server process per
+chat. If a host shares one server and provides neither metadata nor a unique
+environment value, those chats share the `"default"` interpreter.
 
 ## Tools
 
@@ -92,7 +137,8 @@ repl_execute("'clean'")         -> result 'clean'
 3. State persists. Do not re-import or reconnect unless needed.
 4. A timeout kills the worker and loses in-memory state. Do not retry
    side-effecting cells automatically.
-5. `input()` and `getpass()` are not interactive. Ask the user in chat, then
+5. `input()` and `getpass()` are not interactive. They return an
+   `InputRequired` execution report with the prompt. Ask the user in chat, then
    pass values as arguments/literals or through `repl_run_file` args. Do not ask
    the user to paste secrets into chat.
 6. `repl_reset` gives a clean namespace; `repl_stop` releases the slot.
@@ -137,8 +183,9 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
   `repl_run_file`; 16,384 chars per captured stream; 16 chats per server.
 - No persistence across MCP server restarts.
 - Timeout/reset/stop discard in-memory state.
-- `0.1.0` is **OpenCode-only**: it requires OpenCode session metadata. Command
-  Code and DSH are not supported yet; they return `MissingSession`.
+- Command Code and DSH work through `PYTHON_REPL_MCP_SESSION` or the
+  per-process `"default"`; a shared server without unique env values shares one
+  interpreter across chats.
 - A stop/reset cleanup-accounting failure can discard readable partial output
   (`capture_9`); normal stop/reset is covered.
 - No callbacks/events, broker, or agent-to-agent messaging in this release.
@@ -147,8 +194,9 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
 
 ## Troubleshooting
 
-- `MissingSession`: the host did not provide
-  `_meta["ai.opencode/sessionID"]`; use OpenCode for this release.
+- `MissingSession`: present metadata is malformed (wrong type or empty), or
+  `PYTHON_REPL_MCP_SESSION` is invalid. Omit the metadata or set a valid env
+  value; absent metadata is not an error.
 - `python-repl-mcp` not found: use `python -m python_repl_mcp.server` as the
   configured command.
 - Empty/odd result after `repl_execute`: call `repl_execute` again with a simple
@@ -160,4 +208,4 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
 - `python -m pytest -q`: 100 passed
 - Ruff check/format, Pyright strict, Mypy strict: green
 - Installed shared-Python smoke: `41+1 -> 42`, then `x+2 -> 43`
-- Release commit: `955de39`; tag `v0.1.0`
+- Release tag: `v0.1.1`

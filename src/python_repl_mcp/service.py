@@ -71,6 +71,10 @@ class ReplService:
     def session_count(self) -> int:
         return len(self._slots)
 
+    @property
+    def session_id(self) -> str | None:
+        return self._config.session_id
+
     # -- execution ---------------------------------------------------------
 
     async def execute(

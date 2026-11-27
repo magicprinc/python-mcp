@@ -13,6 +13,7 @@ import ast
 import builtins
 import contextlib
 import ctypes
+import getpass
 import msvcrt
 import os
 import sys
@@ -58,6 +59,26 @@ class _Exit(Exception):
     def __init__(self, status: int) -> None:
         super().__init__(status)
         self.status = status
+
+
+class _InputRequired(Exception):
+    """Raised instead of blocking on a terminal the server does not have."""
+
+    def __init__(self, kind: str, prompt: object) -> None:
+        super().__init__(kind, prompt)
+        self.kind = kind
+        self.prompt = str(prompt)
+
+
+def _install_input_guard() -> None:
+    def guarded_input(prompt: object = "") -> str:
+        raise _InputRequired("input", prompt)
+
+    def guarded_getpass(prompt: str = "Password: ", stream: object = None) -> str:
+        raise _InputRequired("getpass", prompt)
+
+    builtins.input = guarded_input
+    getpass.getpass = guarded_getpass  # type: ignore[assignment]
 
 
 def _sanitize(text: str) -> str:
@@ -236,6 +257,15 @@ def _run_cell(
     try:
         # Executing a submitted cell or file is the product, not an injection boundary.
         exec(compiled, namespace)  # nosec B102
+    except _InputRequired as exc:
+        prompt = _cap(exc.prompt, 500)
+        message = _cap(
+            f"{exc.kind}() requested {prompt!r}; this server has no TTY. "
+            "Ask the user in chat and re-run with the value as an argument or "
+            "literal. For secure input use a file/env or a visible terminal.",
+            MAX_MESSAGE_CHARS,
+        )
+        return None, WorkerError(type="InputRequired", message=message)
     except BaseException as exc:
         # Drop this helper's own frame so the report starts at the cell/file.
         traceback_obj = exc.__traceback__
@@ -406,6 +436,7 @@ def main() -> int:
     for which in (0, 1, 2):
         _redirect(devnull, which)
 
+    _install_input_guard()
     namespace = _Namespace({"__name__": "__main__", "__builtins__": builtins})
     reader = FrameReader()
     try:

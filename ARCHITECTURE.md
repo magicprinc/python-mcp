@@ -41,11 +41,15 @@ before either entry point can reserve its protocol stream. Check for quiet
 startup with the launch interpreter and environment before wiring OpenCode.
 Worker startup garbage fails closed; there is no bootstrap for noisy hooks.
 
-Read `ctx.request_context.meta["ai.opencode/sessionID"]` in an injected SDK tool
-context. Validate a bounded, nonempty string, treat it as an opaque key and use
-it only in `dict[str, KernelHandle]`. It is absent from tool schemas, paths and
-diagnostics. Missing or invalid metadata returns `MissingSession` before any
-resource allocation. There is no shared fallback or transport-session identity.
+Resolve the session key in this order: OpenCode's
+`ctx.request_context.meta["ai.opencode/sessionID"]` when the key is present;
+otherwise the validated `PYTHON_REPL_MCP_SESSION` environment value; otherwise
+the per-process `"default"` key. Validate a bounded, nonempty string, treat it as
+an opaque key and use it only in `dict[str, KernelHandle]`. It is absent from tool
+schemas, paths and diagnostics. Present but invalid metadata fails closed with
+`MissingSession`; an absent key uses the fallback. Hosts without per-call
+metadata must set a unique environment value per chat or run one server process
+per chat, otherwise they share the `"default"` interpreter.
 
 | Tool | Inputs exposed to the model | Successful effect |
 |---|---|---|
@@ -169,7 +173,8 @@ job assignment fails closed; no weaker process-tree fallback is offered.
   temp root (inherited user-private ACL) and allocates absolute,
   unique per-cell stdout/stderr paths under it. The worker duplicates private
   control fds as non-inheritable and redirects standard input to devnull, so
-  `input()` raises `EOFError`. Redirect fd 1/2 during each cell, including native
+  `input()` and `getpass()` raise a structured `InputRequired` execution report.
+  Redirect fd 1/2 during each cell, including native
   and ordinary inherited child output; idle writes go to devnull. Test real
   Windows child inheritance. Use a bounded per-stream snapshot before sending the
   normal response; on timeout/death the server reads those paths after drain,

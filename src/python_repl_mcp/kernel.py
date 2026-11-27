@@ -410,7 +410,7 @@ class Kernel:
                 stderr=outcome.stderr,
                 truncated=outcome.truncated,
                 fresh_kernel=fresh,
-                error_code="ExecutionError",
+                error_code="InputRequired" if error is not None and error.type == "InputRequired" else "ExecutionError",
                 error_message=error.message if error is not None else "execution failed",
                 error_type=error.type if error is not None else None,
                 error_traceback=error.traceback if error is not None else None,

@@ -7,7 +7,7 @@ opaque dictionary key, never a path, a schema field or a diagnostic value.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from typing import Annotated, Final, cast
 
@@ -16,14 +16,18 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, Field
 
 from python_repl_mcp import __version__
-from python_repl_mcp.config import Config, load_config
+from python_repl_mcp.config import (
+    DEFAULT_SESSION,
+    MAX_SESSION_ID_CHARS,
+    Config,
+    load_config,
+)
 from python_repl_mcp.errors import MissingSession, ReplError
 from python_repl_mcp.kernel import ExecuteOutcome
 from python_repl_mcp.protocol import MAX_CODE_CHARS
 from python_repl_mcp.service import ReplService
 
 SESSION_META_KEY: Final = "ai.opencode/sessionID"
-MAX_SESSION_ID_CHARS: Final = 512
 DEFAULT_TIMEOUT_SECONDS: Final = 30.0
 MAX_TIMEOUT_SECONDS: Final = 600.0
 
@@ -58,12 +62,25 @@ def _service(ctx: Context) -> ReplService:
     return cast(ReplService, ctx.request_context.lifespan_context)
 
 
+def _valid_session(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= MAX_SESSION_ID_CHARS
+
+
 def _session_id(ctx: Context) -> str:
     meta = ctx.request_context.meta
-    value = meta.get(SESSION_META_KEY) if meta else None
-    if not isinstance(value, str) or not value or len(value) > MAX_SESSION_ID_CHARS:
-        raise MissingSession(f"missing or invalid {SESSION_META_KEY!r} metadata")
-    return value
+    if meta is not None:
+        values = cast("Mapping[str, object]", meta)
+        if SESSION_META_KEY in values:
+            value = values[SESSION_META_KEY]
+            if not _valid_session(value):
+                raise MissingSession(f"invalid {SESSION_META_KEY!r} metadata")
+            return cast(str, value)
+    configured = _service(ctx).session_id
+    if configured is not None:
+        if not _valid_session(configured):  # pragma: no cover - load_config validates it
+            raise MissingSession("invalid PYTHON_REPL_MCP_SESSION")
+        return configured
+    return DEFAULT_SESSION
 
 
 def _render(model: ResultModel) -> str:

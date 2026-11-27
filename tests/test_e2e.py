@@ -83,12 +83,13 @@ async def test_e01_tools_routing_and_isolation(workdir: Path, chat_id: str) -> N
         assert decode(reused) == (41, pid_a[1])
         assert structured(reused)["fresh_kernel"] is False
 
-        for meta in (None, {}, {SESSION_KEY: 5}, {SESSION_KEY: ""}):
-            if meta is None:
-                result = await call(session, "repl_execute", None, code="x = 999")
-            else:
-                result = await session.call_tool("repl_execute", {"code": "x = 999"}, meta=meta)
-                assert isinstance(result, CallToolResult)
+        # Missing metadata uses the process default; malformed metadata fails closed.
+        default = await execute(session, None, "default_value = 7")
+        assert structured(default)["ok"] is True
+        assert decode(await execute(session, None, "default_value")) == 7
+        for meta in ({SESSION_KEY: 5}, {SESSION_KEY: ""}):
+            result = await session.call_tool("repl_execute", {"code": "x = 999"}, meta=meta)
+            assert isinstance(result, CallToolResult)
             assert result.is_error is True
             assert error_code(result) == "MissingSession"
 
@@ -107,6 +108,17 @@ async def test_e01_tools_routing_and_isolation(workdir: Path, chat_id: str) -> N
         stopped = await call(session, "repl_stop", "never-existed")
         assert structured(stopped)["ok"] is True
         assert decode(await execute(session, chat_a, "os.getpid()")) == pid_a[1]
+
+
+async def test_e01b_session_env_and_metadata_priority(workdir: Path, chat_id: str) -> None:
+    async with connect(workdir, extra_env={"PYTHON_REPL_MCP_SESSION": "command-code-chat"}) as session:
+        assert structured(await execute(session, None, "x = 'env'"))["ok"] is True
+        assert decode(await execute(session, None, "x")) == "env"
+        assert structured(await execute(session, chat_id, "x = 'meta'"))["ok"] is True
+        assert decode(await execute(session, None, "x")) == "env"
+    async with connect(workdir) as session:
+        assert structured(await execute(session, None, "y = 1"))["ok"] is True
+        assert decode(await execute(session, None, "y")) == 1
 
 
 async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: str) -> None:
@@ -352,8 +364,18 @@ async def test_e06_streams_capture_limits_and_late_writers(workdir: Path, chat_i
         assert "late-child" not in str(first["stdout"])
         assert "late-child" not in str(second["stdout"])
 
-        eof = failed(await execute(session, chat, 'input("prompt")'), "ExecutionError")
-        assert eof["error"]["type"] == "EOFError"  # type: ignore[index]
+        prompted = failed(
+            await execute(session, chat, "kept = 1" + chr(10) + 'input("Name: ")'),
+            "InputRequired",
+        )
+        assert prompted["error"]["type"] == "InputRequired"  # type: ignore[index]
+        assert "Name:" in str(prompted["error"]["message"])  # type: ignore[index]
+        assert decode(await execute(session, chat, "kept")) == 1
+        secure = failed(
+            await execute(session, chat, "import getpass" + chr(10) + 'getpass.getpass("Token: ")'),
+            "InputRequired",
+        )
+        assert "Token:" in str(secure["error"]["message"])  # type: ignore[index]
         assert structured(await execute(session, chat, "6 * 7"))["result"] == "42"
 
 

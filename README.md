@@ -16,13 +16,17 @@ configuration, tool rules and known limits.
 | `repl_reset()` | End the chat's interpreter and wait for a clean replacement to be ready. |
 | `repl_stop()` | End the chat's interpreter without replacement. |
 
-Chat identity comes from `_meta["ai.opencode/sessionID"]` on each call; it is not
-a tool argument. Different chats are fully isolated and run independently.
+Session resolution: OpenCode's `_meta["ai.opencode/sessionID"]` when present;
+otherwise `PYTHON_REPL_MCP_SESSION`; otherwise the per-process `"default"` key.
+There is no session tool argument. For Command Code or DSH, set a unique
+`PYTHON_REPL_MCP_SESSION` per chat or run one server process per chat.
 
 ## Requirements
 
 - Windows 10/11, CPython 3.15+, `pip`, the `mcp` package.
 - No virtualenv, no `uv`. User-site packages are available to executed cells.
+- Optional `PYTHON_REPL_MCP_SESSION` for hosts that do not send OpenCode
+  metadata.
 
 ## Install and run
 
@@ -51,8 +55,10 @@ MCP over stdin/stdout only. Verified against OpenCode v2.4.2's
 }
 ```
 
-Do not add a chat/session argument: OpenCode supplies
-`_meta["ai.opencode/sessionID"]` on every call, and that is the only routing key.
+Do not add a chat/session argument. OpenCode supplies
+`_meta["ai.opencode/sessionID"]` on every call; other hosts can set
+`PYTHON_REPL_MCP_SESSION` in the server environment, or run one server process
+per chat and use the `"default"` key.
 
 `PYTHON_REPL_MCP_WORKDIR` selects the working directory for executed cells
 (defaults to the server's current directory). The server's `PYTHONPATH` is
@@ -61,7 +67,7 @@ are enabled.
 
 ## Behaviour and limits
 
-- Interactive `input()` raises `EOFError`; there is no TTY.
+- `input()` and `getpass()` raise a structured `InputRequired` report; there is no TTY. Ask the user in chat and pass values as arguments/literals.
 - `repl_run_file` resolves relative paths against the configured workdir and
   restores the previous `__file__`/`sys.argv` after the script. Files/arguments
   that cannot fit the private 2 MiB frame budget are rejected before a worker starts. Files written by

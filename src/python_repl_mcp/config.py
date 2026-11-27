@@ -17,6 +17,9 @@ if TYPE_CHECKING:  # pragma: no cover - type-only import avoids a runtime cycle
     from python_repl_mcp.kernel import Kernel
 
 WORKDIR_ENV: Final = "PYTHON_REPL_MCP_WORKDIR"
+SESSION_ENV: Final = "PYTHON_REPL_MCP_SESSION"
+DEFAULT_SESSION: Final = "default"
+MAX_SESSION_ID_CHARS: Final = 512
 
 AfterSpawnHook = Callable[["Kernel"], Awaitable[None]]
 BeforeConfirmExitHook = Callable[["Kernel"], Awaitable[None]]
@@ -37,6 +40,7 @@ class Hooks:
 @dataclass(frozen=True, slots=True)
 class Config:
     workdir: Path
+    session_id: str | None = None
     max_sessions: int = 16
     handshake_timeout: float = 15.0
     default_timeout: float = 30.0
@@ -50,4 +54,7 @@ def load_config() -> Config:
     workdir = Path(raw) if raw else Path.cwd()
     if not workdir.is_dir():
         raise ValueError(f"{WORKDIR_ENV} is not a directory: {workdir}")
-    return Config(workdir=workdir.resolve())
+    session_id = os.environ.get(SESSION_ENV)
+    if session_id is not None and (not session_id or len(session_id) > MAX_SESSION_ID_CHARS):
+        raise ValueError(f"{SESSION_ENV} must be a nonempty string of at most {MAX_SESSION_ID_CHARS} characters")
+    return Config(workdir=workdir.resolve(), session_id=session_id or None)
