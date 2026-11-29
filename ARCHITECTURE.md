@@ -31,8 +31,8 @@ selected data and reusable `.py` files explicitly before switching if needed.
 
 ## 2. Public contract
 
-Target CPython 3.14+ (acceptance host: 3.14.10), installed user-site libraries, pip
-only, native Windows; default OpenCode stdio interoperability. Use the official
+Target CPython 3.14+ (acceptance host: 3.14.10), libraries in the server
+interpreter/venv (user-site when enabled), pip only, native Windows; default OpenCode stdio interoperability. Use the official
 `mcp` 2.3.0 `MCPServer` and its Pydantic dependency. OpenCode v2.4.2 is installed;
 its [MCP documentation](https://opencode.ai/docs/mcp-servers#context) specifies
 the per-call metadata. Verify the installed host separately from SDK fixtures.
@@ -98,7 +98,8 @@ namespace, cell evaluation and fd capture. Keep Windows handle code in a small
   exits on EOF or any other byte. Acquire and assign the launcher to the job
   before sending that byte; no await between checking admission, storing
   ownership, assigning and writing the gate. Start the real worker with the
-  active interpreter, `-P -u`, verified package path and user-site enabled.
+  active interpreter, `-P -u`, verified package path and the interpreter's
+  site-packages; user-site remains available only when enabled.
   The launcher passes fd 0/1/2 explicitly and waits on the worker's process
   handle (`Popen.wait()`), then exits with its status. It never waits for pipe
   EOF. Release the temporary Win32 process handle used for job assignment

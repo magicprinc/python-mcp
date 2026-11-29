@@ -1,7 +1,7 @@
-# Agent handoff — python-repl-mcp 0.1.2
+# Agent handoff — python-repl-mcp 0.1.3
 
 Repository: <https://github.com/magicprinc/python-mcp>
-Release tag: `v0.1.2`
+Release tag: `v0.1.3`
 Local checkout on this machine: `D:\REPO\github\python-mcp`
 
 This is the note to give another **local** agent. It explains what the server
@@ -23,22 +23,24 @@ re-reading data every call would be wasteful.
 ```powershell
 git clone https://github.com/magicprinc/python-mcp.git
 cd python-mcp
-git checkout v0.1.2
+git checkout v0.1.3
 python -m pip install --user .
 python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
-Expected version: `0.1.2`.
+Expected version: `0.1.3`.
 
 If the agent runs on this same machine and `target/` is present, it can install
 the wheel instead:
 
 ```powershell
-python -m pip install --user .\target\0.1.2\python_repl_mcp-0.1.2-py3-none-any.whl
+python -m pip install --user .\target\0.1.3\python_repl_mcp-0.1.3-py3-none-any.whl
 ```
 
 Requirements: Windows 10/11, CPython 3.14+, `mcp==2.3.0`,
-`pydantic>=2.14,<3`.
+`pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its
+site-packages are available to executed cells. User-site imports are available
+only when enabled.
 
 ## OpenCode configuration
 
@@ -213,4 +215,5 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
   returned `42`, then `43` in the same kernel; no shell/Jupyter used
 - OpenCode local MCP entries must set `"protocol": "2026-07-28"` (SDK 2.3.0
   advertises that protocol; without it OpenCode rejects the initialize handshake)
-- Release tag: `v0.1.2`
+- Release tag: `v0.1.3`
+- Verified on CPython 3.14.10 in a venv with `PYTHONNOUSERSITE=1`

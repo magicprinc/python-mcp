@@ -126,12 +126,17 @@ async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: 
     async with connect(workdir) as session:
         server = server_process()
         chat_a, chat_b = chat_id, f"{chat_id}-b"
+        baseline = {(process.pid, process.create_time()) for process in launcher_processes(server.pid)}
+
+        def current_launchers() -> set[tuple[int, float]]:
+            return {(process.pid, process.create_time()) for process in launcher_processes(server.pid)} - baseline
+
         assert structured(await execute(session, chat_a, "import os, time\nmarker = 'keep'"))["ok"] is True
         old_pid = int(decode(await execute(session, chat_a, "os.getpid()")))
         old_created = process_create_time(old_pid)
         assert structured(await execute(session, chat_b, "marker = 'b-keep'"))["ok"] is True
         b_pid = int(decode(await execute(session, chat_b, "import os\nos.getpid()")))
-        await wait_until(lambda: len(launcher_processes(server.pid)) == 2, message="two worker trees")
+        await wait_until(lambda: len(current_launchers()) == 2, message="two worker trees")
 
         holding = asyncio.create_task(
             execute(
@@ -141,10 +146,10 @@ async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: 
             )
         )
         await wait_until(ready.exists, message="cell A1 to start")
-        before_launchers = {(process.pid, process.create_time()) for process in launcher_processes(server.pid)}
+        before_launchers = current_launchers()
         reset = await call(session, "repl_reset", chat_a)
         assert structured(reset)["ok"] is True
-        after_launchers = {(process.pid, process.create_time()) for process in launcher_processes(server.pid)}
+        after_launchers = current_launchers()
         assert len(after_launchers) == 2
         assert len(before_launchers & after_launchers) == 1, (
             "reset must acknowledge a ready replacement, not the old tree"
@@ -185,8 +190,8 @@ async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: 
         failed(await holding, "Stopped")
         await wait_dead(child_pid, child_created)
         await wait_dead(a_pid_after_reset)
-        await wait_until(lambda: len(launcher_processes(server.pid)) == 1, message="stop to leave only chat B")
-        assert len(launcher_processes(server.pid)) == 1
+        await wait_until(lambda: len(current_launchers()) == 1, message="stop to leave only chat B")
+        assert len(current_launchers()) == 1
         again = await call(session, "repl_stop", chat_a)
         assert structured(again)["ok"] is True
 
@@ -194,7 +199,7 @@ async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: 
         assert structured(fresh)["fresh_kernel"] is True
         assert decode(fresh)[0] is False
         assert decode(fresh)[1] != old_pid
-        await wait_until(lambda: len(launcher_processes(server.pid)) == 2, message="the explicit restart tree")
+        await wait_until(lambda: len(current_launchers()) == 2, message="the explicit restart tree")
 
         assert decode(await execute(session, chat_b, "(marker, os.getpid())")) == ("b-keep", b_pid)
 
@@ -426,17 +431,24 @@ async def test_e07_bounds_workdir_imports_and_schema(workdir: Path, chat_id: str
         site_state = await execute(
             session,
             chat_id,
-            "import site, sys" + chr(10) + "(site.ENABLE_USER_SITE, site.getusersitepackages() in sys.path)",
+            "import site, sys"
+            + chr(10)
+            + "(site.ENABLE_USER_SITE, site.getusersitepackages() in sys.path,"
+            + " sys.prefix != sys.base_prefix, any('site-packages' in p for p in sys.path))",
         )
-        assert decode(site_state) == (True, True)
-        user_import = await execute(
+        user_enabled, user_path, in_venv, has_site = decode(site_state)
+        assert (user_enabled and user_path) or (in_venv and has_site), (
+            "the worker must expose an available package environment"
+        )
+        external_import = await execute(
             session,
             chat_id,
-            "import pytest, site"
+            "import pytest, sys"
             + chr(10)
-            + "(pytest.__file__, str(pytest.__file__).startswith(site.getusersitepackages()))",
+            + "(pytest.__file__, any(str(pytest.__file__).startswith(p)"
+            + " for p in sys.path if 'site-packages' in p))",
         )
-        assert decode(user_import)[1] is True, "a real user-site module must import"
+        assert decode(external_import)[1] is True, "a real installed module must import"
 
 
 async def test_e07_noisy_worker_startup_fails_closed(workdir: Path, tmp_path: Path, chat_id: str) -> None:

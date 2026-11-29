@@ -185,8 +185,11 @@ def launcher_processes(server_pid: int) -> list[psutil.Process]:
     for child in psutil.Process(server_pid).children(recursive=True):
         try:
             command = " ".join(child.cmdline())
+            parent_command = " ".join(child.parent().cmdline())
         except psutil.Error:
             continue
-        if "launcher.py" in command:
+        # A venv can put a redirector and the real interpreter in one logical
+        # process tree; count only the top-level launcher per worker.
+        if "launcher.py" in command and "launcher.py" not in parent_command:
             result.append(child)
     return result

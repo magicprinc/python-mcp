@@ -24,7 +24,7 @@ There is no session tool argument. For Command Code or DSH, set a unique
 ## Requirements
 
 - Windows 10/11, CPython 3.14+, `pip`, the `mcp` package.
-- No virtualenv, no `uv`. User-site packages are available to executed cells.
+- Use the interpreter or venv that launches the server; its site-packages are available to executed cells. User-site imports are available only when enabled.
 - Optional `PYTHON_REPL_MCP_SESSION` for hosts that do not send OpenCode
   metadata.
 
@@ -63,8 +63,9 @@ per chat and use the `"default"` key.
 
 `PYTHON_REPL_MCP_WORKDIR` selects the working directory for executed cells
 (defaults to the server's current directory). The server's `PYTHONPATH` is
-prepended with the installed package path for the worker, and user-site imports
-are enabled.
+prepended with the installed package path for the worker; the worker uses the
+server interpreter and its site-packages, with user-site enabled only when the
+environment allows it.
 
 ## Behaviour and limits
 
