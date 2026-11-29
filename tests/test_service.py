@@ -1390,3 +1390,186 @@ def test_read_script_accepts_a_bom_at_the_character_limit(tmp_path: Path) -> Non
     script.write_bytes(bytes([0xEF, 0xBB, 0xBF]) + ("\U00010400" * 200_000).encode("utf-8"))
     source = service._read_script(script)
     assert len(source) == 200_000
+
+
+FAULT_FRAME = b'{"id": 900001, "ok": true, "result": "x"}\n'
+
+
+async def fault_idle_chat(service: ReplService) -> tuple[Kernel, int, Path]:
+    """Warm chat A, return its real worker PID and spool, then inject a fatal receiver fault."""
+    await service.execute("a", "import os" + chr(10) + "worker_pid = os.getpid()", 10)
+    kernel = service._slots["a"].kernel
+    spool = kernel._tempdir
+    assert spool is not None
+    pid = int((await service.execute("a", "worker_pid", 10)).result or 0)
+    kernel.handle_pipe_data(1, FAULT_FRAME)
+    return kernel, pid, spool
+
+
+async def test_idle_protocol_fault_releases_capacity_after_confirmed_cleanup(workdir: Path) -> None:
+    service = await start_service(workdir, max_sessions=1)
+    try:
+        kernel, pid, spool = await fault_idle_chat(service)
+        await wait_dead(pid)
+        retirement = kernel._close_task
+        assert retirement is not None, "an idle fatal fault must schedule the shared retirement"
+        await asyncio.wait_for(retirement, 20)
+        await wait_until(lambda: service.session_count == 0, message="confirmed cleanup to release the slot")
+        assert not spool.exists(), "confirmed cleanup must remove the spool"
+        result = await service.execute("b", "40 + 2", 10)
+        assert result.ok and result.result == "42"
+    finally:
+        await service.close()
+
+
+async def test_cancelled_retry_reaps_the_confirmed_retired_slot(workdir: Path) -> None:
+    entered, confirm = asyncio.Event(), asyncio.Event()
+
+    async def before_confirm_exit(_kernel: object) -> None:
+        entered.set()
+        await confirm.wait()
+
+    service = await start_service(
+        workdir,
+        max_sessions=1,
+        cleanup_timeout=5.0,
+        hooks=Hooks(before_confirm_exit=before_confirm_exit),
+    )
+    retry = None
+    try:
+        kernel, pid, spool = await fault_idle_chat(service)
+        retry = asyncio.create_task(service.execute("a", "1", 10))
+        await asyncio.wait_for(entered.wait(), 10)
+        assert service._slots["a"].lock.locked(), "the retry must hold the slot lock while retirement confirms"
+        assert not kernel.is_closed
+        assert service.session_count == 1
+        with pytest.raises(CapacityExceeded):
+            await service.execute("b", "1", 10)
+
+        retirement = kernel._close_task
+        assert retirement is not None
+        retirement.add_done_callback(lambda _: retry.cancel())
+        confirm.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(retry, 20)
+        assert service.session_count == 0, "a cancelled retry must not retain the confirmed retired slot"
+        assert not spool.exists()
+        result = await service.execute("b", "40 + 2", 10)
+        assert result.ok and result.result == "42"
+        await wait_dead(pid)
+    finally:
+        confirm.set()
+        if retry is not None and not retry.done():
+            retry.cancel()
+            with contextlib.suppress(BaseException):
+                await retry
+        await service.close()
+
+
+async def test_cancelled_start_waiter_preserves_the_shared_starting_kernel(workdir: Path) -> None:
+    entered, gate = asyncio.Event(), asyncio.Event()
+    spawned: list[int | None] = []
+
+    async def after_spawn(kernel: object) -> None:
+        spawned.append(getattr(kernel, "pid", None))
+        entered.set()
+        await gate.wait()
+
+    service = await start_service(workdir, hooks=Hooks(after_spawn=after_spawn))
+    first = None
+    try:
+        first = asyncio.create_task(service.execute("a", "1", 10))
+        await asyncio.wait_for(entered.wait(), 20)
+        kernel = service._slots["a"].kernel
+
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        retirement = kernel._close_task
+        gate.set()
+        if retirement is not None:
+            await asyncio.wait_for(retirement, 20)
+
+        result = await service.execute("a", "1 + 1", 10)
+        assert result.ok and result.result == "2"
+        assert len(spawned) == 1, "a cancelled tool waiter must not kill the shared starting worker"
+        assert service._slots["a"].kernel is kernel
+        assert service._slots["a"].state is SlotState.READY
+        assert service.session_count == 1
+    finally:
+        gate.set()
+        if first is not None and not first.done():
+            first.cancel()
+            with contextlib.suppress(BaseException):
+                await first
+        await service.close()
+
+
+async def test_cancelled_replacement_waiter_keeps_the_already_starting_replacement(workdir: Path) -> None:
+    close_entered, close_gate = asyncio.Event(), asyncio.Event()
+    spawn_entered, spawn_gate = asyncio.Event(), asyncio.Event()
+    spawned: list[int | None] = []
+
+    async def before_confirm_exit(_kernel: object) -> None:
+        close_entered.set()
+        await close_gate.wait()
+
+    async def after_spawn(kernel: object) -> None:
+        spawned.append(getattr(kernel, "pid", None))
+        if len(spawned) == 1:
+            return
+        spawn_entered.set()
+        await spawn_gate.wait()
+
+    service = await start_service(
+        workdir,
+        max_sessions=1,
+        cleanup_timeout=10.0,
+        hooks=Hooks(after_spawn=after_spawn, before_confirm_exit=before_confirm_exit),
+    )
+    retry = None
+    replacement = None
+    try:
+        old_kernel, old_pid, _ = await fault_idle_chat(service)
+        await asyncio.wait_for(close_entered.wait(), 20)
+
+        retry = asyncio.create_task(service.execute("a", "1", 10))
+        await wait_until(lambda: service._slots["a"].lock.locked(), message="the retry to join the shared close")
+        close_gate.set()
+        await asyncio.wait_for(spawn_entered.wait(), 20)
+        slot = service._slots["a"]
+        replacement = slot.kernel
+        assert replacement is not old_kernel and old_kernel.is_closed
+        assert len(spawned) == 2
+
+        retry.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(retry, 20)
+        assert service._slots.get("a") is slot and slot.kernel is replacement, (
+            "a cancelled retry must not reap the replacement"
+        )
+        assert slot.state is SlotState.STARTING
+        with pytest.raises(CapacityExceeded):
+            await service.execute("b", "1", 10)
+        assert service.session_count == 1
+
+        spawn_gate.set()
+        result = await service.execute("a", "2 + 2", 10)
+        assert result.ok and result.result == "4"
+        assert service._slots["a"].kernel is replacement
+        assert replacement.is_ready
+        assert len(spawned) == 2, "the next caller must reuse the already-starting replacement"
+        await wait_dead(old_pid)
+    finally:
+        close_gate.set()
+        spawn_gate.set()
+        if retry is not None and not retry.done():
+            retry.cancel()
+            with contextlib.suppress(BaseException):
+                await retry
+        try:
+            await service.close()
+        finally:
+            # Keep ownership of the test worker even if a faulty service loses its slot.
+            if replacement is not None and not replacement.is_closed:
+                await asyncio.wait_for(asyncio.shield(replacement.close()), 20)

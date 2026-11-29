@@ -344,6 +344,9 @@ class Kernel:
         self._dead = True
         self._settle_ready(Failure("protocol", message))
         self._fail_pending(Failure("protocol", message))
+        # Report before request_close marks the kernel closing: an idle owner
+        # must still see the fault and start the shared retirement.
+        self._notify_dead()
         self.request_close()
 
     # -- execution ---------------------------------------------------------

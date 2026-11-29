@@ -119,6 +119,13 @@ class ReplService:
             self._check_not_busy(slot)
             try:
                 await self._ensure_ready(slot)
+            except asyncio.CancelledError:
+                # Only a confirmed-closed admitted kernel may be reaped.  A
+                # starting kernel is shared with later callers and must keep
+                # starting after this waiter is cancelled.
+                if admitted_kernel.is_closed:
+                    self._reap(slot, admitted_kernel)
+                raise
             except ReplError:
                 if (
                     created
