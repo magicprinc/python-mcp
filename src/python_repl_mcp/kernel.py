@@ -166,7 +166,8 @@ class Kernel:
             raise exc
 
     async def _spawn(self) -> None:
-        self._tempdir = Path(tempfile.mkdtemp(prefix="python-repl-mcp-"))
+        if self._tempdir is None:
+            self._tempdir = Path(tempfile.mkdtemp(prefix="python-repl-mcp-"))
         self._job = Job()
         # A venv ``python.exe`` is a redirector that forks the real interpreter
         # before the job assignment, so the tree would start outside the job.
@@ -351,6 +352,49 @@ class Kernel:
 
     # -- execution ---------------------------------------------------------
 
+    def prepare_file_request(self, code: str, *, filename: str, argv: list[str] | None) -> None:
+        """Reserve the spool and prove the exact file request fits before any start."""
+        if self._tempdir is None:
+            try:
+                self._tempdir = Path(tempfile.mkdtemp(prefix="python-repl-mcp-"))
+            except OSError as exc:
+                raise KernelStartError("the worker capture spool could not be created") from exc
+        cell = self._cell + 1
+        out_path = self._tempdir / f"cell-{cell}-stdout.txt"
+        err_path = self._tempdir / f"cell-{cell}-stderr.txt"
+        encode_frame(
+            self._build_request(
+                self._next_id,
+                out_path,
+                err_path,
+                code,
+                filename=filename,
+                argv=argv,
+                file_mode=True,
+            )
+        )
+
+    @staticmethod
+    def _build_request(
+        request_id: int,
+        out_path: Path,
+        err_path: Path,
+        code: str,
+        *,
+        filename: str,
+        argv: list[str] | None,
+        file_mode: bool,
+    ) -> Request:
+        return Request(
+            id=request_id,
+            code=code,
+            stdout=str(out_path),
+            stderr=str(err_path),
+            mode="file" if file_mode else "cell",
+            filename=filename,
+            argv=argv or [],
+        )
+
     async def execute(
         self,
         code: str,
@@ -378,19 +422,16 @@ class Kernel:
             raise KernelNotReady("worker request pipe is closed")
         writer = cast(asyncio.WriteTransport, gate)
         try:
-            writer.write(
-                encode_frame(
-                    Request(
-                        id=request_id,
-                        code=code,
-                        stdout=str(out_path),
-                        stderr=str(err_path),
-                        mode="file" if file_mode else "cell",
-                        filename=filename,
-                        argv=argv or [],
-                    )
-                )
+            request = self._build_request(
+                request_id,
+                out_path,
+                err_path,
+                code,
+                filename=filename,
+                argv=argv,
+                file_mode=file_mode,
             )
+            writer.write(encode_frame(request))
             outcome = await asyncio.wait_for(asyncio.shield(future), timeout_seconds)
         except TimeoutError:
             self._fail_pending(Failure("timeout", f"cell exceeded {timeout_seconds:g} s"))

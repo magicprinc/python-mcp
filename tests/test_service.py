@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import json
 import shutil
 import sys
+import tempfile
 import threading
 from collections.abc import Coroutine
 from dataclasses import dataclass, replace
@@ -29,6 +31,7 @@ from python_repl_mcp.errors import (
     StartupFailed,
 )
 from python_repl_mcp.kernel import Kernel
+from python_repl_mcp.protocol import MAX_FRAME_BYTES
 from python_repl_mcp.service import ReplService, SlotState
 
 pytestmark = pytest.mark.anyio
@@ -1754,3 +1757,167 @@ async def test_forced_release_during_capture_never_confirms_the_snapshot(workdir
                 await asyncio.wait_for(asyncio.shield(close_task), 20)
         if spool is not None:
             shutil.rmtree(spool, ignore_errors=True)
+
+
+def file_request_bytes(code: str, *, request_id: int, cell: int, spool: Path, path: Path, arguments: list[str]) -> int:
+    payload = {
+        "id": request_id,
+        "code": code,
+        "stdout": str(spool / f"cell-{cell}-stdout.txt"),
+        "stderr": str(spool / f"cell-{cell}-stderr.txt"),
+        "mode": "file",
+        "filename": str(path),
+        "argv": [str(path), *arguments],
+    }
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+@pytest.mark.parametrize("over", [False, True], ids=["exact", "over"])
+async def test_file_request_frame_limit_is_exact(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, warm: bool, over: bool
+) -> None:
+    spool = workdir / "spool"
+    reserved = {"called": False}
+
+    def known_mkdtemp(*args: object, **kwargs: object) -> str:
+        reserved["called"] = True
+        spool.mkdir(exist_ok=True)
+        return str(spool)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", known_mkdtemp)
+    spawned: list[int | None] = []
+
+    async def after_spawn(kernel: object) -> None:
+        spawned.append(getattr(kernel, "pid", None))
+
+    service = await start_service(workdir, hooks=Hooks(after_spawn=after_spawn))
+    try:
+        if warm:
+            for _ in range(10):
+                assert (await service.execute("a", "kept = 'a'", 10)).ok
+            kernel = service._slots["a"].kernel
+            request_id, cell = 10, 11
+            assert (kernel._next_id, kernel.cell_count) == (request_id, cell - 1)
+            spool_path = kernel._tempdir
+            assert spool_path is not None
+        else:
+            kernel = None
+            request_id = 0
+            cell = 1
+            spool_path = spool
+
+        script = workdir / "limit_file.py"
+        path = script.resolve()
+        weird = 'quote" slash\\ tab\t newline\n sep\u2028 emoji😀'
+        head = "#"
+        tail = "\nimport sys\nvalue = 42\nreceived = sys.argv[1]\n"
+        base = head + tail
+        n = MAX_FRAME_BYTES - file_request_bytes(
+            base, request_id=request_id, cell=cell, spool=spool_path, path=path, arguments=[weird]
+        )
+        assert n > 0
+        exact = head + "a" * n + tail
+        assert (
+            file_request_bytes(exact, request_id=request_id, cell=cell, spool=spool_path, path=path, arguments=[weird])
+            == MAX_FRAME_BYTES
+        )
+        code = head + "a" * (n + 1) + tail
+        assert (
+            file_request_bytes(code, request_id=request_id, cell=cell, spool=spool_path, path=path, arguments=[weird])
+            == MAX_FRAME_BYTES + 1
+        )
+        script.write_text(code if over else exact, encoding="utf-8", newline="")
+
+        if over:
+            with pytest.raises(FileError):
+                await service.run_file("a", script.name, [weird], 30)
+            if warm:
+                assert len(spawned) == 1
+                assert service._slots["a"].kernel is kernel and kernel.is_ready
+                assert (kernel._next_id, kernel.cell_count) == (request_id, cell - 1)
+                assert (await service.execute("a", "kept", 10)).result == "'a'"
+            else:
+                assert service.session_count == 0
+                assert not spawned
+                if reserved["called"]:
+                    assert not spool_path.exists()
+        else:
+            outcome = await service.run_file("a", script.name, [weird], 30)
+            assert outcome.ok
+            assert (await service.execute("a", "value", 10)).result == "42"
+            assert ast.literal_eval(str((await service.execute("a", "received", 10)).result)) == weird
+            if warm:
+                assert (await service.execute("a", "kept", 10)).result == "'a'"
+                assert service._slots["a"].kernel is kernel
+            else:
+                assert len(spawned) == 1
+                assert service.session_count == 1
+    finally:
+        await service.close()
+
+
+async def test_file_prepare_spool_failure_reports_startup_and_releases_capacity(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = workdir / "valid.py"
+    script.write_text("value = 1\n", encoding="utf-8")
+    original = tempfile.mkdtemp
+    state = {"fail": True}
+
+    def fail_once(*args: object, **kwargs: object) -> str:
+        if state["fail"]:
+            state["fail"] = False
+            raise PermissionError("injected spool creation failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", fail_once)
+    service = await start_service(workdir, max_sessions=1)
+    try:
+        with pytest.raises(StartupFailed):
+            await service.run_file("a", script.name, [], 10)
+        assert service.session_count == 0
+        assert (await service.execute("b", "1 + 1", 10)).result == "2"
+    finally:
+        await service.close()
+
+
+async def test_closed_file_replacement_over_limit_releases_capacity(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    known = workdir / "known-spool"
+
+    def known_mkdtemp(*args: object, **kwargs: object) -> str:
+        known.mkdir(exist_ok=True)
+        return str(known)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", known_mkdtemp)
+    service = await start_service(workdir, max_sessions=1)
+    try:
+        assert (await service.execute("a", "kept = 'a'", 10)).ok
+        kernel = service._slots["a"].kernel
+        await asyncio.wait_for(kernel.close(), 20)
+        assert kernel.is_closed
+        assert service.session_count == 1
+
+        script = workdir / "over.py"
+        path = script.resolve()
+        arguments = ["arg"]
+        head = "#"
+        tail = "\nimport sys\nvalue = 42\nreceived = sys.argv[1]\n"
+        n = MAX_FRAME_BYTES - file_request_bytes(
+            head + tail, request_id=0, cell=1, spool=known, path=path, arguments=arguments
+        )
+        code = head + "a" * (n + 1) + tail
+        assert (
+            file_request_bytes(code, request_id=0, cell=1, spool=known, path=path, arguments=arguments)
+            == MAX_FRAME_BYTES + 1
+        )
+        script.write_text(code, encoding="utf-8", newline="")
+
+        with pytest.raises(FileError):
+            await service.run_file("a", script.name, arguments, 30)
+        assert service.session_count == 0, "a rejected closed-chat replacement must release the slot"
+        assert (await service.execute("b", "1 + 1", 10)).result == "2"
+    finally:
+        await service.close()

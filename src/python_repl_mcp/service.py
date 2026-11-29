@@ -9,7 +9,7 @@ accepted, so cancelling a caller cannot orphan a process.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -104,6 +104,13 @@ class ReplService:
         admitted_lifecycle = slot.lifecycle
         admitted_kernel = slot.kernel
         self._check_not_busy(slot)
+        prepare: Callable[[Kernel], None] | None = None
+        if file_mode:
+
+            def prepare_request(kernel: Kernel) -> None:
+                kernel.prepare_file_request(code, filename=filename, argv=argv)
+
+            prepare = prepare_request
         hooks = self._config.hooks
         if hooks is not None and hooks.execution_waiting is not None and slot.lock.locked():
             await hooks.execution_waiting(session_id)
@@ -118,7 +125,13 @@ class ReplService:
                 raise StaleWorker("a lifecycle operation replaced the worker")
             self._check_not_busy(slot)
             try:
-                await self._ensure_ready(slot)
+                await self._ensure_ready(slot, prepare)
+            except KernelStartError as exc:
+                self._discard_unstarted(slot, generation)
+                raise StartupFailed(str(exc)) from exc
+            except ProtocolError as exc:
+                self._discard_unstarted(slot, generation)
+                raise FileError("file and arguments exceed the private frame limit") from exc
             except asyncio.CancelledError:
                 # Only a confirmed-closed admitted kernel may be reaped.  A
                 # starting kernel is shared with later callers and must keep
@@ -179,14 +192,13 @@ class ReplService:
             for argument in arguments:
                 if len(argument) > MAX_ARG_CHARS:
                     raise FileError("a script argument exceeds the size limit")
-            placeholder = "x" * 2048
             try:
                 encode_frame(
                     Request(
                         id=0,
                         code=source or "\n",
-                        stdout=placeholder,
-                        stderr=placeholder,
+                        stdout="",
+                        stderr="",
                         mode="file",
                         filename=str(path),
                         argv=[str(path), *arguments],
@@ -353,41 +365,38 @@ class ReplService:
         """
         self._preflights.pop(session_id, None)
 
-    async def _ensure_ready(self, slot: _Slot) -> None:
+    async def _ensure_ready(self, slot: _Slot, prepare: Callable[[Kernel], None] | None = None) -> None:
         kernel = slot.kernel
-        if kernel.is_ready:
-            slot.state = SlotState.READY
-            return
-        if kernel.is_closed:
+        start = kernel.start_task
+        if kernel.is_closed or (
+            start is not None
+            and start.done()
+            and (start.cancelled() or start.exception() is not None or not kernel.is_ready)
+        ):
+            # One selection point: retire the old worker and install a clean,
+            # not-yet-started kernel; the caller prepares it exactly once.
             await self._retire(slot)
             self._check_open()
             self._ensure_current(slot)
-            kernel = await self._replace(slot)
+            kernel = self._replace(slot)
 
-        start = kernel.start_task
-        if start is None:
-            await self._start_kernel(slot, kernel)
-        elif not start.done():
-            await self._await_start(slot, kernel, start)
-        else:
-            failed = start.cancelled() or start.exception() is not None
-            if failed or not kernel.is_ready:
-                # A previous attempt failed or the worker died while idle; this
-                # call is an explicit retry and starts from a clean kernel.
-                await self._retire(slot)
-                self._check_open()
-                self._ensure_current(slot)
-                kernel = await self._replace(slot)
+        if prepare is not None:
+            prepare(kernel)
+        if not kernel.is_ready:
+            start = kernel.start_task
+            if start is None:
+                await self._start_kernel(slot, kernel)
+            elif not start.done():
+                await self._await_start(slot, kernel, start)
 
         if slot.kernel is not kernel or not kernel.is_ready:
             raise StaleWorker("the worker was replaced while this call waited")
         slot.state = SlotState.READY
 
-    async def _replace(self, slot: _Slot) -> Kernel:
+    def _replace(self, slot: _Slot) -> Kernel:
         self._check_open()
         kernel = self._new_kernel(slot.session_id)
         slot.kernel = kernel
-        await self._start_kernel(slot, kernel)
         return kernel
 
     async def _start_kernel(self, slot: _Slot, kernel: Kernel) -> None:
@@ -494,6 +503,18 @@ class ReplService:
     @staticmethod
     def _lifecycle_active(slot: _Slot) -> bool:
         return slot.lifecycle is not None and not slot.lifecycle.done()
+
+    def _discard_unstarted(self, slot: _Slot, generation: int) -> None:
+        """Drop a current unstarted slot after preparation rejected the request."""
+        kernel = slot.kernel
+        if self._slots.get(slot.session_id) is not slot or slot.generation != generation:
+            return
+        if self._lifecycle_active(slot):
+            return
+        if kernel.start_task is not None or kernel.is_ready or kernel.is_closed:
+            return
+        kernel.dispose()
+        self._remove(slot)
 
     def _remove(self, slot: _Slot) -> None:
         if self._slots.get(slot.session_id) is slot:
