@@ -1,4 +1,4 @@
-# Agent handoff — python-repl-mcp 0.1.5
+# Agent handoff — python-repl-mcp 0.1.6
 
 Repository: <https://github.com/magicprinc/python-mcp>
 Previous published version: `v0.1.4`
@@ -26,14 +26,14 @@ venv and install the candidate wheel:
 ```powershell
 uv venv --python 3.14 .venv
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
-uv pip install --python $python D:\REPO\github\python-mcp\target\0.1.5\python_repl_mcp-0.1.5-py3-none-any.whl
+uv pip install --python $python D:\REPO\github\python-mcp\target\0.1.6\python_repl_mcp-0.1.6-py3-none-any.whl
 & $python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
 Install into the interpreter that launches the server. Installing into a
 shared venv or changing a live host's wiring is a separate rollout step.
 
-Expected version: `0.1.5`.
+Expected version: `0.1.6`.
 
 Requirements: Windows 10/11, CPython 3.14.x, `uv`, `mcp==2.3.0`,
 `pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its

@@ -88,8 +88,10 @@ environment allows it.
   unavailable output or unconfirmed cleanup of an interrupted cell. Worker stdio
   is UTF-8. Disk use by a surviving child process is not capped.
 - After idle exit or a fatal idle protocol error, the server frees the slot
-  once it confirms the worker tree has exited. Failed capture-directory
-  deletion is logged independently of worker exit.
+  once it confirms the worker tree has exited. A capture directory that was
+  locked at that moment is retried once by the next `repl_stop` (even for an
+  absent chat) or by normal shutdown; a still-locked or overflow path is
+  logged and dropped.
 - An uncaught Python exception is a normal execution report; it does not kill
   the interpreter. `os._exit()` kills the worker; the next call starts clean.
 - A timeout terminates the whole worker process tree (Windows Job Object) and
