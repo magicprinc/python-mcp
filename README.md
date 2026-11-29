@@ -23,7 +23,7 @@ There is no session tool argument. For Command Code or DSH, set a unique
 
 ## Requirements
 
-- Windows 10/11, CPython 3.15+, `pip`, the `mcp` package.
+- Windows 10/11, CPython 3.14+, `pip`, the `mcp` package.
 - No virtualenv, no `uv`. User-site packages are available to executed cells.
 - Optional `PYTHON_REPL_MCP_SESSION` for hosts that do not send OpenCode
   metadata.

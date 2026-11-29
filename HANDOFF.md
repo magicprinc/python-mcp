@@ -37,7 +37,7 @@ the wheel instead:
 python -m pip install --user .\target\0.1.2\python_repl_mcp-0.1.2-py3-none-any.whl
 ```
 
-Requirements: Windows 10/11, CPython 3.15+, `mcp==2.3.0`,
+Requirements: Windows 10/11, CPython 3.14+, `mcp==2.3.0`,
 `pydantic>=2.14,<3`.
 
 ## OpenCode configuration

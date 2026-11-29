@@ -31,7 +31,7 @@ selected data and reusable `.py` files explicitly before switching if needed.
 
 ## 2. Public contract
 
-Target CPython 3.15+ (acceptance host: 3.15.2), installed user-site libraries, pip
+Target CPython 3.14+ (acceptance host: 3.14.10), installed user-site libraries, pip
 only, native Windows; default OpenCode stdio interoperability. Use the official
 `mcp` 2.3.0 `MCPServer` and its Pydantic dependency. OpenCode v2.4.2 is installed;
 its [MCP documentation](https://opencode.ai/docs/mcp-servers#context) specifies
