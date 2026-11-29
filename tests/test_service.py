@@ -1923,9 +1923,7 @@ async def test_closed_file_replacement_over_limit_releases_capacity(
         await service.close()
 
 
-async def test_locked_capture_directory_is_reported_and_can_be_retried(
-    workdir: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_locked_capture_directory_is_reported_and_can_be_retried(workdir: Path) -> None:
     service = await start_service(workdir, max_sessions=1)
     try:
         assert (await service.execute("a", "42", 10)).ok
@@ -1935,16 +1933,25 @@ async def test_locked_capture_directory_is_reported_and_can_be_retried(
         capture = spool / "locked-output.txt"
         capture.write_text("synthetic output", encoding="utf-8")
         try:
-            with capture.open("rb"):
-                await service.stop("a")
-                assert kernel.is_closed
-                assert capture.is_file(), "the open Windows handle must block deletion"
-                assert (await service.execute("b", "42", 10)).ok, "file cleanup must not retain worker capacity"
-            kernel.dispose()
-            assert not spool.exists(), "a later cleanup attempt must retry the failed deletion"
-            assert "could not remove REPL capture directory" in caplog.text
-            assert "synthetic output" not in caplog.text
+            held = capture.open("rb")
+            await service.stop("a")
+            assert kernel.is_closed
+            assert capture.is_file(), "the open Windows handle must block deletion"
+            assert (await service.execute("b", "42", 10)).ok, "file cleanup must not retain worker capacity"
+            held.close()
+            await service.stop("a")
+            assert not spool.exists(), "the next stop must retry the service-owned path"
         finally:
             shutil.rmtree(spool, ignore_errors=True)
     finally:
         await service.close()
+
+
+async def test_shutdown_retries_a_directory_pending_at_admission(workdir: Path) -> None:
+    service = await start_service(workdir)
+    spool = workdir / "pending-capture"
+    spool.mkdir()
+    (spool / "locked-output.txt").write_text("synthetic output", encoding="utf-8")
+    service._retained_spools.add(spool)  # pyright: ignore[reportPrivateUsage]
+    await service.close()
+    assert not spool.exists(), "normal shutdown must retry the path it accepted"

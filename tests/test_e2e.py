@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import psutil
@@ -798,3 +799,33 @@ async def test_run_file_errors_args_and_traceback(workdir: Path, chat_id: str) -
         timed = await call(session, "repl_run_file", chat_id, file_path="slow.py", timeout_seconds=0.5)
         assert failed(timed, "Timeout")["capture_complete"] is True
         assert decode(await execute(session, chat_id, "1 + 1")) == 2
+
+
+async def test_e11_locked_capture_directory_is_retried_later(workdir: Path, chat_id: str) -> None:
+    """A file open at stop must not cost the worker or its retry: release, then stop again."""
+    spool_root = workdir / "spool"
+    spool_root.mkdir()
+    b_chat = "chat-b-" + uuid.uuid4().hex
+    async with connect(
+        workdir,
+        extra_env={"TEMP": str(spool_root), "TMP": str(spool_root)},
+    ) as session:
+        a_pid = int(str(decode(await execute(session, chat_id, "import os" + chr(10) + "os.getpid()"))))
+        (spool,) = spool_root.glob("python-repl-mcp-*")
+        b_pid = int(str(decode(await execute(session, b_chat, "import os" + chr(10) + "os.getpid()"))))
+        blocked = spool / "locked-output.txt"
+        blocked.write_text("synthetic output", encoding="utf-8")
+        held = blocked.open("rb")
+        stopped = await call(session, "repl_stop", chat_id)
+        assert stopped.is_error is False
+        await wait_dead(a_pid)
+        assert held.readable() and blocked.is_file(), "the open handle must block deletion"
+        held.close()
+        assert spool.is_dir(), "the path must survive the locked stop"
+
+        retried = await call(session, "repl_stop", chat_id)
+        assert retried.is_error is False
+        assert not spool.exists(), "the second stop must retry the retained directory"
+        assert decode(await execute(session, b_chat, "7 * 6")) == 42
+        assert int(str(decode(await execute(session, b_chat, "os.getpid()")))) == b_pid
+    assert not spool.exists()

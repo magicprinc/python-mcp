@@ -123,6 +123,7 @@ class Kernel:
         self._spawn_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
         self._exit_grace: asyncio.TimerHandle | None = None
+        self._retired_spool: Path | None = None
 
     @property
     def cell_count(self) -> int:
@@ -633,17 +634,27 @@ class Kernel:
         self.dispose()
 
     def dispose(self) -> None:
+        """Delete the capture directory now; a locked path is retained for the service."""
         path = self._tempdir
         if path is None:
             return
+        if self._retired_spool == path:
+            return
+        self._retired_spool = None
         try:
             shutil.rmtree(path)
         except FileNotFoundError:
             pass
         except OSError as exc:
             _LOGGER.warning("could not remove REPL capture directory %s (%s)", path.name, type(exc).__name__)
+            self._retired_spool = path
             return
         self._tempdir = None
+
+    def take_retired_spool(self) -> Path | None:
+        """Release a directory left by a retired worker to its service owner."""
+        path, self._retired_spool = self._retired_spool, None
+        return path
 
 
 def _failure_report(failure: Failure) -> tuple[str, str]:
