@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import shutil
 import subprocess  # nosec B404
 import sys
@@ -49,6 +50,7 @@ _EXIT_GRACE_SECONDS: Final = 0.25
 _POLL_SECONDS: Final = 0.02
 _PACKAGE_ROOT: Final = Path(__file__).resolve().parent.parent
 _LAUNCHER: Final = Path(__file__).resolve().with_name("launcher.py")
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -631,9 +633,17 @@ class Kernel:
         self.dispose()
 
     def dispose(self) -> None:
-        path, self._tempdir = self._tempdir, None
-        if path is not None:
-            shutil.rmtree(path, ignore_errors=True)
+        path = self._tempdir
+        if path is None:
+            return
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _LOGGER.warning("could not remove REPL capture directory %s (%s)", path.name, type(exc).__name__)
+            return
+        self._tempdir = None
 
 
 def _failure_report(failure: Failure) -> tuple[str, str]:

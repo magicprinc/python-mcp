@@ -1921,3 +1921,30 @@ async def test_closed_file_replacement_over_limit_releases_capacity(
         assert (await service.execute("b", "1 + 1", 10)).result == "2"
     finally:
         await service.close()
+
+
+async def test_locked_capture_directory_is_reported_and_can_be_retried(
+    workdir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = await start_service(workdir, max_sessions=1)
+    try:
+        assert (await service.execute("a", "42", 10)).ok
+        kernel = service._slots["a"].kernel
+        spool = kernel._tempdir
+        assert spool is not None
+        capture = spool / "locked-output.txt"
+        capture.write_text("synthetic output", encoding="utf-8")
+        try:
+            with capture.open("rb"):
+                await service.stop("a")
+                assert kernel.is_closed
+                assert capture.is_file(), "the open Windows handle must block deletion"
+                assert (await service.execute("b", "42", 10)).ok, "file cleanup must not retain worker capacity"
+            kernel.dispose()
+            assert not spool.exists(), "a later cleanup attempt must retry the failed deletion"
+            assert "could not remove REPL capture directory" in caplog.text
+            assert "synthetic output" not in caplog.text
+        finally:
+            shutil.rmtree(spool, ignore_errors=True)
+    finally:
+        await service.close()
