@@ -7,8 +7,10 @@ import asyncio
 import contextlib
 import sys
 import threading
-from dataclasses import replace
+from collections.abc import Coroutine
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import psutil
 import pytest
@@ -19,6 +21,7 @@ from python_repl_mcp.config import Config, Hooks
 from python_repl_mcp.errors import (
     CapacityExceeded,
     CleanupIncomplete,
+    FileError,
     SessionBusy,
     ShuttingDown,
     StaleWorker,
@@ -116,6 +119,475 @@ async def test_stop_during_file_read_cannot_start_a_worker(workdir: Path, monkey
             with contextlib.suppress(BaseException):
                 await pending
         await service.close()
+
+
+def script_with_marker(workdir: Path, name: str, marker: str, sentinel: str) -> Path:
+    """A real script whose observable effects are one marker file and one namespace name."""
+    path = workdir / name
+    path.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(workdir / marker)!r}).write_text('ran', encoding='utf-8')\n"
+        f"{sentinel} = 'ran'\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+class ReadGate:
+    """Hold named preflight reads in their worker threads and own the test's async tasks."""
+
+    def __init__(self, service: ReplService, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._original = service._read_script
+        self._holds: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self.tasks: list[asyncio.Task[Any]] = []
+        monkeypatch.setattr(service, "_read_script", self._read)
+
+    def _read(self, path: Path) -> str:
+        hold = self._holds.get(path.name)
+        if hold is not None:
+            started, release = hold
+            started.set()
+            if not release.wait(30):
+                raise TimeoutError(f"the test did not release the read of {path.name}")
+        return self._original(path)
+
+    def hold(self, *names: str) -> None:
+        for name in names:
+            self._holds[name] = (threading.Event(), threading.Event())
+
+    async def wait(self, name: str) -> None:
+        assert await asyncio.to_thread(self._holds[name][0].wait, 10), f"{name} did not reach the read barrier"
+
+    def release(self, name: str) -> None:
+        self._holds[name][1].set()
+
+    def spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self.tasks.append(task)
+        return task
+
+    async def finish(self, service: ReplService) -> None:
+        for _, release in self._holds.values():
+            release.set()
+        for task in self.tasks:
+            if task.done():
+                if not task.cancelled():
+                    task.exception()
+                continue
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        await service.close()
+
+
+def pause_lifecycle_body(
+    service: ReplService,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    order: list[str] | None = None,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Pause the real ``_do_reset``/``_do_stop`` body so acceptance is visible without transitions."""
+    entered, gate = asyncio.Event(), asyncio.Event()
+    original = getattr(service, name)
+
+    async def wrapper(slot: Any) -> None:
+        if order is not None:
+            order.append("body")
+        entered.set()
+        await gate.wait()
+        await original(slot)
+
+    monkeypatch.setattr(service, name, wrapper)
+    return entered, gate
+
+
+def park_file_read(
+    monkeypatch: pytest.MonkeyPatch, service: ReplService, order: list[str]
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Park the first file-read await on an asyncio gate; every other thread call stays real."""
+    real_to_thread = asyncio.to_thread
+    parked, release = asyncio.Event(), asyncio.Event()
+    armed = True
+
+    def filtered_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        nonlocal armed
+        if not armed or func != service._read_script:
+            return real_to_thread(func, *args, **kwargs)
+        armed = False
+
+        async def wait_for_release() -> Any:
+            parked.set()
+            await release.wait()
+            order.append("read")
+            return func(*args, **kwargs)
+
+        return wait_for_release()
+
+    monkeypatch.setattr(asyncio, "to_thread", filtered_to_thread)
+    return parked, release
+
+
+@dataclass(frozen=True)
+class CutoffCase:
+    label: str
+    operation: str = "reset"
+    warm: bool = False
+    warm_while_reading: bool = False
+    partner: bool = False
+
+
+CUTOFF_CASES = [
+    CutoffCase("warm reset with a concurrent B read", operation="reset", warm=True, partner=True),
+    CutoffCase("cold reset"),
+    CutoffCase("cold stop", operation="stop"),
+    CutoffCase("independently warmed stop", operation="stop", warm_while_reading=True),
+    CutoffCase("independently warmed reset", warm_while_reading=True),
+]
+
+
+@pytest.mark.parametrize("case", CUTOFF_CASES, ids=lambda case: case.label)
+async def test_accepted_lifecycle_cuts_off_a_held_file_read(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, case: CutoffCase
+) -> None:
+    script_with_marker(workdir, "held.py", "held.marker", "held_ran")
+    later = script_with_marker(workdir, "later.py", "later.marker", "later_ran")
+    script_with_marker(workdir, "partner.py", "partner.marker", "partner_ran")
+    spawned: list[int | None] = []
+
+    async def after_spawn(kernel: object) -> None:
+        spawned.append(getattr(kernel, "pid", None))
+
+    service = await start_service(workdir, hooks=Hooks(after_spawn=after_spawn))
+    gate = ReadGate(service, monkeypatch)
+    gate.hold("held.py")
+    if case.partner:
+        gate.hold("partner.py")
+    try:
+        if case.warm or case.partner:
+            await service.execute("a", "import os" + chr(10) + "shared = []", 10)
+        if case.partner:
+            await service.execute("b", "import os" + chr(10) + "kept = 'b'", 10)
+            b_pid = int((await service.execute("b", "os.getpid()", 10)).result or 0)
+        initial = len(spawned)
+
+        held = gate.spawn(service.run_file("a", "held.py", [], 10))
+        await gate.wait("held.py")
+        if case.partner:
+            partner = gate.spawn(service.run_file("b", "partner.py", [], 10))
+            await gate.wait("partner.py")
+
+        worker_pid = None
+        if case.warm:
+            worker_pid = int((await service.execute("a", "os.getpid()", 10)).result or 0)
+        if case.warm_while_reading:
+            assert (await service.execute("a", "import os" + chr(10) + "independent = 'warm'", 10)).ok
+            worker_pid = int((await service.execute("a", "os.getpid()", 10)).result or 0)
+
+        operation = service.reset("a") if case.operation == "reset" else service.stop("a")
+        await asyncio.wait_for(operation, 20)
+        assert not held.done(), "the lifecycle must not wait for a blocked preflight read"
+        expected = initial + int(case.warm_while_reading) + int(case.operation == "reset")
+        assert len(spawned) == expected, "only the accepted lifecycle may change the worker set"
+        if case.operation == "reset":
+            assert service._slots["a"].state is SlotState.READY
+            assert service._slots["a"].kernel.is_ready
+        else:
+            assert "a" not in service._slots
+        if worker_pid is not None:
+            await wait_dead(worker_pid)
+
+        if case.partner:
+            gate.release("partner.py")
+            kept = await asyncio.wait_for(partner, 20)
+            assert kept.ok and str(kept.file).endswith("partner.py")
+            assert (workdir / "partner.marker").exists()
+            assert int((await service.execute("b", "os.getpid()", 10)).result or 0) == b_pid
+            assert (await service.execute("b", "kept", 10)).result == "'b'"
+
+        gate.release("held.py")
+        with pytest.raises(StaleWorker):
+            await asyncio.wait_for(held, 20)
+        assert not (workdir / "held.marker").exists(), "a cut-off read must not run its script"
+        assert len(spawned) == expected, "a rejected read must not create a worker"
+        assert service.session_count == int(case.operation == "reset") + int(case.partner)
+
+        outcome = await service.run_file("a", later.name, [], 10)
+        assert outcome.ok and (workdir / "later.marker").exists()
+        if case.operation == "stop":
+            assert len(spawned) == expected + 1
+        check = await service.execute("a", "('held_ran' in dir(), 'later_ran' in dir())", 10)
+        assert ast.literal_eval(str(check.result)) == (False, True)
+        assert not service._preflights, "a completed read must not leave a preflight marker"
+    finally:
+        await gate.finish(service)
+
+
+@pytest.mark.parametrize("body_name", ["_do_reset", "_do_stop"])
+async def test_acceptance_is_visible_before_the_lifecycle_task_starts(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, body_name: str
+) -> None:
+    script_with_marker(workdir, "held.py", "held.marker", "held_ran")
+    later = script_with_marker(workdir, "later.py", "later.marker", "later_ran")
+    spawned: list[int | None] = []
+
+    async def after_spawn(kernel: object) -> None:
+        spawned.append(getattr(kernel, "pid", None))
+
+    service = await start_service(workdir, hooks=Hooks(after_spawn=after_spawn))
+    gate = ReadGate(service, monkeypatch)
+    order: list[str] = []
+    entered, body = pause_lifecycle_body(service, monkeypatch, body_name, order=order)
+    parked, release = park_file_read(monkeypatch, service, order)
+    try:
+        await service.execute("a", "import os" + chr(10) + "shared = []", 10)
+        old_pid = int((await service.execute("a", "os.getpid()", 10)).result or 0)
+        held = gate.spawn(service.run_file("a", "held.py", [], 10))
+        await asyncio.wait_for(parked.wait(), 10)
+
+        slot = service._slots["a"]
+        generation, kernel = slot.generation, slot.kernel
+        # The caller task is scheduled first; the already-parked read is released
+        # second, so the caller's synchronous admission runs before it resumes.
+        lifecycle = gate.spawn(service.reset("a") if body_name == "_do_reset" else service.stop("a"))
+        release.set()
+        with pytest.raises(StaleWorker):
+            await asyncio.wait_for(held, 20)
+        assert order == ["read", "body"], "the read must resume before the scheduled lifecycle task starts"
+        assert entered.is_set()
+        assert slot.generation == generation and slot.kernel is kernel, "the lifecycle task must not have run its work"
+        assert not lifecycle.done()
+        assert not (workdir / "held.marker").exists()
+        assert len(spawned) == 1, "the rejected read must not add a worker"
+
+        body.set()
+        await asyncio.wait_for(lifecycle, 20)
+        await wait_dead(old_pid)
+        if body_name == "_do_reset":
+            assert slot.state is SlotState.READY and slot.kernel is not kernel
+            assert len(spawned) == 2
+        else:
+            assert service.session_count == 0
+            assert len(spawned) == 1
+        assert not service._preflights, "acceptance cleanup must not leave a preflight marker"
+
+        outcome = await service.run_file("a", later.name, [], 10)
+        assert outcome.ok and (workdir / "later.marker").exists()
+        check = await service.execute("a", "('held_ran' in dir(), 'later_ran' in dir())", 10)
+        assert ast.literal_eval(str(check.result)) == (False, True)
+    finally:
+        body.set()
+        release.set()
+        await gate.finish(service)
+
+
+@pytest.mark.parametrize("mode", ["capacity", "busy"])
+async def test_rejected_lifecycle_call_does_not_invalidate_a_pending_read(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    script_with_marker(workdir, "survivor.py", "survivor.marker", "survivor_ran")
+    service = await start_service(workdir, max_sessions=1 if mode == "capacity" else 16)
+    gate = ReadGate(service, monkeypatch)
+    gate.hold("survivor.py")
+    entered: asyncio.Event | None = None
+    body: asyncio.Event | None = None
+    if mode == "busy":
+        entered, body = pause_lifecycle_body(service, monkeypatch, "_do_reset")
+    try:
+        if mode == "capacity":
+            await service.execute("b", "kept = 'b'", 10)
+            reading = gate.spawn(service.run_file("a", "survivor.py", [], 10))
+            await gate.wait("survivor.py")
+            with pytest.raises(CapacityExceeded):
+                await service.reset("a")
+            await service.stop("b")
+        else:
+            assert entered is not None and body is not None
+            await service.execute("a", "import os", 10)
+            accepted = gate.spawn(service.reset("a"))
+            await asyncio.wait_for(entered.wait(), 10)
+            reading = gate.spawn(service.run_file("a", "survivor.py", [], 10))
+            await gate.wait("survivor.py")
+            with pytest.raises(SessionBusy):
+                await service.reset("a")
+            body.set()
+            await asyncio.wait_for(accepted, 20)
+
+        gate.release("survivor.py")
+        outcome = await asyncio.wait_for(reading, 20)
+        assert outcome.ok, "a rejected lifecycle call must leave the pending read valid"
+        assert (workdir / "survivor.marker").exists()
+        assert service.session_count == 1
+    finally:
+        if body is not None:
+            body.set()
+        await gate.finish(service)
+
+
+async def test_read_admitted_during_a_busy_stop_stays_stale(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script_with_marker(workdir, "held.py", "held.marker", "held_ran")
+    later = script_with_marker(workdir, "later.py", "later.marker", "later_ran")
+    spawned: list[int | None] = []
+
+    async def after_spawn(kernel: object) -> None:
+        spawned.append(getattr(kernel, "pid", None))
+
+    service = await start_service(workdir, hooks=Hooks(after_spawn=after_spawn))
+    gate = ReadGate(service, monkeypatch)
+    gate.hold("held.py")
+    entered, body = pause_lifecycle_body(service, monkeypatch, "_do_stop")
+    try:
+        await service.execute("a", "import os", 10)
+        old_pid = int((await service.execute("a", "os.getpid()", 10)).result or 0)
+        stop_task = gate.spawn(service.stop("a"))
+        await asyncio.wait_for(entered.wait(), 10)
+
+        held = gate.spawn(service.run_file("a", "held.py", [], 10))
+        await gate.wait("held.py")
+        with pytest.raises(SessionBusy):
+            await service.stop("a")
+
+        body.set()
+        await asyncio.wait_for(stop_task, 20)
+        await wait_dead(old_pid)
+        gate.release("held.py")
+        with pytest.raises(StaleWorker):
+            await asyncio.wait_for(held, 20)
+        assert not (workdir / "held.marker").exists()
+        assert service.session_count == 0
+        assert len(spawned) == 1, "a read from a stopped generation must not start a worker"
+
+        outcome = await service.run_file("a", later.name, [], 10)
+        assert outcome.ok and (workdir / "later.marker").exists()
+        assert len(spawned) == 2
+    finally:
+        body.set()
+        await gate.finish(service)
+
+
+async def test_missing_file_while_busy_reports_file_error(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = await start_service(workdir)
+    gate = ReadGate(service, monkeypatch)
+    entered, body = pause_lifecycle_body(service, monkeypatch, "_do_reset")
+    try:
+        await service.execute("a", "1", 10)
+        accepted = gate.spawn(service.reset("a"))
+        await asyncio.wait_for(entered.wait(), 10)
+
+        with pytest.raises(FileError):
+            await service.run_file("a", "missing.py", [], 10)
+        assert not service._preflights, "a file error must not leave a preflight marker"
+        assert service.session_count == 1
+        assert not accepted.done()
+
+        body.set()
+        await asyncio.wait_for(accepted, 20)
+        assert service._slots["a"].state is SlotState.READY
+        assert (await service.execute("a", "1 + 1", 10)).result == "2"
+        later = script_with_marker(workdir, "later.py", "later.marker", "later_ran")
+        outcome = await service.run_file("a", later.name, [], 10)
+        assert outcome.ok and (workdir / "later.marker").exists()
+    finally:
+        body.set()
+        await gate.finish(service)
+
+
+async def test_cancelled_sibling_and_stale_waiter_do_not_invalidate_a_new_reader(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script_with_marker(workdir, "old.py", "old.marker", "old_ran")
+    script_with_marker(workdir, "cancel.py", "cancel.marker", "cancel_ran")
+    script_with_marker(workdir, "new.py", "new.marker", "new_ran")
+    spawned: list[int | None] = []
+
+    async def after_spawn(kernel: object) -> None:
+        spawned.append(getattr(kernel, "pid", None))
+
+    service = await start_service(workdir, hooks=Hooks(after_spawn=after_spawn))
+    gate = ReadGate(service, monkeypatch)
+    gate.hold("old.py", "cancel.py", "new.py")
+    try:
+        await service.execute("a", "import os" + chr(10) + "shared = []", 10)
+        old_pid = int((await service.execute("a", "os.getpid()", 10)).result or 0)
+        old = gate.spawn(service.run_file("a", "old.py", [], 10))
+        await gate.wait("old.py")
+
+        await asyncio.wait_for(service.reset("a"), 20)
+        await wait_dead(old_pid)
+        cancelled = gate.spawn(service.run_file("a", "cancel.py", [], 10))
+        survivor = gate.spawn(service.run_file("a", "new.py", [], 10))
+        await gate.wait("cancel.py")
+        await gate.wait("new.py")
+
+        cancelled.cancel()
+        gate.release("cancel.py")
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert not (workdir / "cancel.marker").exists()
+
+        gate.release("old.py")
+        with pytest.raises(StaleWorker):
+            await asyncio.wait_for(old, 20)
+        assert not (workdir / "old.marker").exists()
+
+        gate.release("new.py")
+        kept = await asyncio.wait_for(survivor, 20)
+        assert kept.ok, "a sibling's cancellation and an old failure must not invalidate a new reader"
+        assert (workdir / "new.marker").exists()
+        assert service.session_count == 1
+        assert len(spawned) == 2
+    finally:
+        await gate.finish(service)
+
+
+async def test_invalid_utf8_cold_read_across_cold_stop_reports_file_error(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (workdir / "bad.py").write_bytes(b"\xff\xfe\x00")
+    spawned: list[int | None] = []
+
+    async def after_spawn(kernel: object) -> None:
+        spawned.append(getattr(kernel, "pid", None))
+
+    service = await start_service(workdir, hooks=Hooks(after_spawn=after_spawn))
+    gate = ReadGate(service, monkeypatch)
+    gate.hold("bad.py")
+    try:
+        reading = gate.spawn(service.run_file("a", "bad.py", [], 10))
+        await gate.wait("bad.py")
+        assert service.session_count == 0
+
+        await service.stop("a")
+        gate.release("bad.py")
+        with pytest.raises(FileError):
+            await asyncio.wait_for(reading, 20)
+        assert service.session_count == 0, "an invalid cold file must not start a worker"
+        assert not spawned
+        assert not service._preflights, "a file error must not leave a preflight marker"
+    finally:
+        await gate.finish(service)
+
+
+async def test_cancelled_last_reader_removes_its_preflight_record(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script_with_marker(workdir, "held.py", "held.marker", "held_ran")
+    service = await start_service(workdir)
+    gate = ReadGate(service, monkeypatch)
+    gate.hold("held.py")
+    try:
+        reading = gate.spawn(service.run_file("a", "held.py", [], 10))
+        await gate.wait("held.py")
+        assert service._preflights, "the pending read must be registered"
+
+        reading.cancel()
+        gate.release("held.py")
+        with pytest.raises(asyncio.CancelledError):
+            await reading
+        assert not service._preflights, "a cancelled last reader must not leave a marker"
+        assert service.session_count == 0, "cancelling a cold read must not start a worker"
+        assert not (workdir / "held.marker").exists()
+    finally:
+        await gate.finish(service)
 
 
 async def test_idle_death_releases_the_slot_and_its_spool(workdir: Path) -> None:

@@ -54,12 +54,20 @@ class _Slot:
     generation: int = 0
 
 
+@dataclass(slots=True)
+class _Preflight:
+    """Identity marker shared by the file reads waiting on one session."""
+
+    waiters: int = 0
+
+
 class ReplService:
     """Owns the session map and every worker process behind it."""
 
     def __init__(self, config: Config) -> None:
         self._config = config
         self._slots: dict[str, _Slot] = {}
+        self._preflights: dict[str, _Preflight] = {}
         self._closed = False
         self._tasks: set[asyncio.Task[object]] = set()
 
@@ -153,30 +161,36 @@ class ReplService:
         """Read one script before any worker is started, then run it in the chat namespace."""
         self._check_open()
         admitted = self._slots.get(session_id)
-        path = await asyncio.to_thread(self._resolve_script, file_path)
-        source = await asyncio.to_thread(self._read_script, path)
-        if admitted is not None and self._slots.get(session_id) is not admitted:
-            raise StaleWorker("the worker was stopped or replaced while the file was read")
-        if len(arguments) > MAX_ARGV - 1:
-            raise FileError(f"more than {MAX_ARGV - 1} script arguments were supplied")
-        for argument in arguments:
-            if len(argument) > MAX_ARG_CHARS:
-                raise FileError("a script argument exceeds the size limit")
-        placeholder = "x" * 2048
+        preflight = self._register_preflight(session_id)
         try:
-            encode_frame(
-                Request(
-                    id=0,
-                    code=source or "\n",
-                    stdout=placeholder,
-                    stderr=placeholder,
-                    mode="file",
-                    filename=str(path),
-                    argv=[str(path), *arguments],
+            path = await asyncio.to_thread(self._resolve_script, file_path)
+            source = await asyncio.to_thread(self._read_script, path)
+            if admitted is not None and self._slots.get(session_id) is not admitted:
+                raise StaleWorker("the worker was stopped or replaced while the file was read")
+            if len(arguments) > MAX_ARGV - 1:
+                raise FileError(f"more than {MAX_ARGV - 1} script arguments were supplied")
+            for argument in arguments:
+                if len(argument) > MAX_ARG_CHARS:
+                    raise FileError("a script argument exceeds the size limit")
+            placeholder = "x" * 2048
+            try:
+                encode_frame(
+                    Request(
+                        id=0,
+                        code=source or "\n",
+                        stdout=placeholder,
+                        stderr=placeholder,
+                        mode="file",
+                        filename=str(path),
+                        argv=[str(path), *arguments],
+                    )
                 )
-            )
-        except ProtocolError as exc:
-            raise FileError("file and arguments exceed the private frame limit") from exc
+            except ProtocolError as exc:
+                raise FileError("file and arguments exceed the private frame limit") from exc
+            if self._preflights.get(session_id) is not preflight:
+                raise StaleWorker("a stop or reset replaced the file read")
+        finally:
+            self._release_preflight(session_id, preflight)
         outcome = await self.execute(
             session_id,
             source or "\n",
@@ -216,14 +230,19 @@ class ReplService:
         self._check_open()
         slot = self._slots.get(session_id) or self._reserve(session_id)
         self._check_not_busy(slot)
+        self._invalidate_preflights(session_id)
         await asyncio.shield(self._start_lifecycle(slot, self._do_reset(slot)))
 
     async def stop(self, session_id: str) -> None:
         self._check_open()
         slot = self._slots.get(session_id)
         if slot is None:
+            # Accepted even without a worker: a read that started earlier still
+            # belongs to a chat that has now been asked to stop.
+            self._invalidate_preflights(session_id)
             return
         self._check_not_busy(slot)
+        self._invalidate_preflights(session_id)
         await asyncio.shield(self._start_lifecycle(slot, self._do_stop(slot)))
 
     async def _do_reset(self, slot: _Slot) -> None:
@@ -304,6 +323,28 @@ class ReplService:
         slot = _Slot(session_id=session_id, kernel=self._new_kernel(session_id))
         self._slots[session_id] = slot
         return slot
+
+    def _register_preflight(self, session_id: str) -> _Preflight:
+        """Join the session's current file-read batch; the caller releases it in ``finally``."""
+        marker = self._preflights.get(session_id)
+        if marker is None:
+            marker = _Preflight()
+            self._preflights[session_id] = marker
+        marker.waiters += 1
+        return marker
+
+    def _release_preflight(self, session_id: str, marker: _Preflight) -> None:
+        marker.waiters -= 1
+        if marker.waiters == 0 and self._preflights.get(session_id) is marker:
+            del self._preflights[session_id]
+
+    def _invalidate_preflights(self, session_id: str) -> None:
+        """Cut off the reads accepted before this lifecycle call.
+
+        The marker is removed, not mutated, so a read that starts later owns a
+        fresh marker while older waiters can only release their own object.
+        """
+        self._preflights.pop(session_id, None)
 
     async def _ensure_ready(self, slot: _Slot) -> None:
         kernel = slot.kernel
