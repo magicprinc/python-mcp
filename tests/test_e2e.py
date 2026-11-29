@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import psutil
@@ -45,6 +46,23 @@ def failed(result: CallToolResult, code: str) -> dict[str, object]:
     actual = error_code(result)
     assert actual == code, f"expected {code}, got {actual}: {payload.get('error')!r}"
     return payload
+
+
+def child_reporting_pid(path: Path) -> str:
+    return (
+        "import os, time\nfrom pathlib import Path\n"
+        f"pid_file = Path({str(path)!r})\n"
+        "pending = pid_file.with_suffix('.pending')\n"
+        "pending.write_text(str(os.getpid()), encoding='ascii')\n"
+        "pending.replace(pid_file)\n"
+        "time.sleep(60)\n"
+    )
+
+
+def live_process_identity(pid: int) -> tuple[int, float]:
+    created = process_create_time(pid)
+    assert created is not None and process_alive(pid, created), f"expected a live process: {pid}"
+    return pid, created
 
 
 async def test_e01_tools_routing_and_isolation(workdir: Path, chat_id: str) -> None:
@@ -134,7 +152,7 @@ async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: 
 
         assert structured(await execute(session, chat_a, "import os, time\nmarker = 'keep'"))["ok"] is True
         old_pid = int(decode(await execute(session, chat_a, "os.getpid()")))
-        old_created = process_create_time(old_pid)
+        old_identity = live_process_identity(old_pid)
         assert structured(await execute(session, chat_b, "marker = 'b-keep'"))["ok"] is True
         b_pid = int(decode(await execute(session, chat_b, "import os\nos.getpid()")))
         await wait_until(lambda: len(current_launchers()) == 2, message="two worker trees")
@@ -150,6 +168,7 @@ async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: 
         before_launchers = current_launchers()
         reset = await call(session, "repl_reset", chat_a)
         assert structured(reset)["ok"] is True
+        assert not process_alive(*old_identity), "reset acknowledged while the old worker still lived"
         after_launchers = current_launchers()
         assert len(after_launchers) == 2
         assert len(before_launchers & after_launchers) == 1, (
@@ -160,7 +179,6 @@ async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: 
         failed(held, "Stopped")
         assert "stdout" in structured(held)
 
-        await wait_dead(old_pid, old_created)
         after = await execute(session, chat_a, "import os\n('marker' in dir(), os.getpid())")
         assert structured(after)["fresh_kernel"] is True
         assert decode(after)[0] is False and decode(after)[1] != old_pid
@@ -168,29 +186,28 @@ async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: 
         assert decode(await execute(session, chat_b, "(marker, os.getpid())")) == ("b-keep", b_pid)
 
         a_pid_after_reset = int(decode(await execute(session, chat_a, "import os" + chr(10) + "os.getpid()")))
+        worker_identity = live_process_identity(a_pid_after_reset)
         # Stop interrupts a held cell, terminates the descendant, and replaces nothing.
         ready.unlink()
         child_pid_file = workdir / "child.pid"
-        stop_cell = (
-            "import subprocess, sys, time\n"
-            f'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
-            f'open({str(child_pid_file)!r}, "w").write(str(child.pid))\n'
-            f'open({str(ready)!r}, "w").write("1")\n'
-            "time.sleep(60)"
-        )
+        child_code = child_reporting_pid(child_pid_file)
+        stop_cell = f"""\
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", {child_code!r}])
+time.sleep(60)
+"""
         holding = asyncio.create_task(execute(session, chat_a, stop_cell))
-        await wait_until(lambda: ready.exists() and child_pid_file.exists(), message="stop cell to start")
-        child_pid = int(child_pid_file.read_text(encoding="utf-8"))
-        child_created = process_create_time(child_pid)
+        await wait_until(child_pid_file.exists, message="the real child to report its PID")
+        child = live_process_identity(int(child_pid_file.read_text(encoding="ascii")))
         worker_pid = int(decode(await call(session, "repl_execute", chat_b, code="os.getpid()")))
         assert worker_pid == b_pid
 
         # The stop call itself must be issued while the cell is held.
         stop_result = await call(session, "repl_stop", chat_a)
         assert structured(stop_result)["ok"] is True
+        assert not process_alive(*child), "stop acknowledged while the child still lived"
+        assert not process_alive(*worker_identity), "stop acknowledged while the worker still lived"
         failed(await holding, "Stopped")
-        await wait_dead(child_pid, child_created)
-        await wait_dead(a_pid_after_reset)
         await wait_until(lambda: len(current_launchers()) == 1, message="stop to leave only chat B")
         assert len(current_launchers()) == 1
         again = await call(session, "repl_stop", chat_a)
@@ -210,33 +227,59 @@ async def test_e04_timeout_terminates_tree_and_reports_partial_output(workdir: P
         chat_a, chat_b = chat_id, f"{chat_id}-b"
         assert structured(await execute(session, chat_b, "value = 'b'"))["ok"] is True
         a_pid = int(decode(await execute(session, chat_a, "import os\nos.getpid()")))
-        a_created = process_create_time(a_pid)
+        worker = live_process_identity(a_pid)
 
-        child_ready = workdir / "child.ready"
-        child_code = f"import pathlib, time; pathlib.Path({str(child_ready)!r}).write_text('ok'); time.sleep(60)"
+        child_ready = workdir / "child.pid"
+        child_code = child_reporting_pid(child_ready)
         code = (
             "import subprocess, sys, time\n"
             'print("out-marker", flush=True)\n'
             'sys.stderr.write("err-marker\\n"); sys.stderr.flush()\n'
-            f'child = subprocess.Popen([sys.executable, "-c", {child_code!r}])\n'
-            "print(child.pid, flush=True)\n"
+            f'subprocess.Popen([sys.executable, "-c", {child_code!r}])\n'
             "time.sleep(60)\n"
         )
         task = asyncio.create_task(execute(session, chat_a, code, timeout_seconds=2.0))
         await wait_until(child_ready.exists, message="child to acknowledge readiness")
+        child = live_process_identity(int(child_ready.read_text(encoding="ascii")))
         payload = failed(await task, "Timeout")
+        assert not process_alive(*child), "timeout returned before the child exited"
+        assert not process_alive(*worker), "timeout returned before the worker exited"
         assert "out-marker" in str(payload["stdout"])
         assert "err-marker" in str(payload["stderr"])
         assert payload["capture_complete"] is True
-        child_pid = int(str(payload["stdout"]).split()[-1])
-        child_created = process_create_time(child_pid) if child_pid else None
-
-        await wait_dead(child_pid, child_created)
-        await wait_dead(a_pid, a_created)
 
         assert decode(await execute(session, chat_b, "value")) == "b"
         fresh = await execute(session, chat_a, "1")
         assert structured(fresh)["ok"] is True and structured(fresh)["fresh_kernel"] is True
+
+
+@pytest.mark.parametrize("tail", ["42", "raise ValueError('expected Python error')"], ids=["success", "error"])
+async def test_unreadable_stdout_is_incomplete_in_mcp_result(workdir: Path, chat_id: str, tail: str) -> None:
+    code = """
+import builtins, io, os, sys
+print("written stdout", flush=True)
+assert os.fstat(1).st_size > 0
+print("surviving stderr", flush=True, file=sys.stderr)
+original_open = builtins.open
+def deny_capture_read(file, mode="r", *args, **kwargs):
+    if mode == "rb" and str(file).endswith("-stdout.txt"):
+        raise PermissionError("probe: capture read refused")
+    return original_open(file, mode, *args, **kwargs)
+builtins.open = io.open = deny_capture_read
+"""
+    async with connect(workdir) as session:
+        result = await execute(session, chat_id, code + tail)
+        if tail == "42":
+            outcome = structured(result)
+            assert decode(result) == 42
+        else:
+            outcome = failed(result, "ExecutionError")
+            error = outcome["error"]
+            assert isinstance(error, dict)
+            assert (error["type"], error["message"]) == ("ValueError", "expected Python error")
+        assert outcome["stdout"] == "" and str(outcome["stderr"]).strip() == "surviving stderr"
+        assert outcome["truncated"] is False
+        assert outcome["capture_complete"] is False, "MCP reply misreported unreadable stdout as complete"
 
 
 async def test_e05_worker_death_is_isolated_and_recovered(workdir: Path, chat_id: str) -> None:
@@ -389,13 +432,14 @@ async def test_e06_streams_capture_limits_and_late_writers(workdir: Path, chat_i
             "InputRequired",
         )
         assert prompted["error"]["type"] == "InputRequired"  # type: ignore[index]
-        assert "Name:" in str(prompted["error"]["message"])  # type: ignore[index]
+        prompted_message = str(prompted["error"]["message"])  # type: ignore[index]
+        assert "Name:" in prompted_message
+        assert "Ask the user in chat" in prompted_message
         assert decode(await execute(session, chat, "kept")) == 1
         secure = failed(
             await execute(session, chat, "import getpass" + chr(10) + 'getpass.getpass("Token: ")'),
             "InputRequired",
         )
-        assert "Token:" in str(secure["error"]["message"])  # type: ignore[index]
         echo = failed(
             await execute(
                 session,
@@ -404,7 +448,16 @@ async def test_e06_streams_capture_limits_and_late_writers(workdir: Path, chat_i
             ),
             "InputRequired",
         )
-        assert "Pin:" in str(echo["error"]["message"])  # type: ignore[index]
+        for message, prompt in (
+            (str(secure["error"]["message"]), "Token:"),  # type: ignore[index]
+            (str(echo["error"]["message"]), "Pin:"),  # type: ignore[index]
+        ):
+            assert prompt in message
+            assert "approved local mechanism" in message
+            assert "environment variable" in message.lower()
+            assert "Ask the user in chat" not in message
+            assert "as an argument or literal" not in message
+        assert "only for non-secret input" in prompted_message
         assert structured(await execute(session, chat, "6 * 7"))["result"] == "42"
 
 
@@ -547,45 +600,49 @@ async def test_e08_exception_keeps_worker_and_state(workdir: Path, chat_id: str)
 
 async def test_i04_idle_death_with_inherited_protocol_writer(workdir: Path, tmp_path: Path, chat_id: str) -> None:
     holder_file = workdir / "holder.pid"
-    holder_env = {"REPL_HOLDER_PID": str(holder_file)}
+    claim_file = workdir / "holder-claimed"
+    holder_code = "import os, stat\nassert stat.S_ISFIFO(os.fstat(1).st_mode)\n" + child_reporting_pid(holder_file)
+    exit_signal = workdir / "exit-worker"
     noise = tmp_path / "holder"
     noise.mkdir()
     (noise / "sitecustomize.py").write_text(
-        "import os, pathlib, subprocess, sys"
-        + chr(10)
-        + 'if "python_repl_mcp.worker" in sys.orig_argv:'
-        + chr(10)
-        + '    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=1)'
-        + chr(10)
-        + '    pathlib.Path(os.environ["REPL_HOLDER_PID"]).write_text(str(child.pid))'
-        + chr(10),
+        f"""\
+import subprocess, sys
+from pathlib import Path
+if "python_repl_mcp.worker" in sys.orig_argv:
+    try:
+        Path({str(claim_file)!r}).touch(exist_ok=False)
+    except FileExistsError:
+        pass
+    else:
+        subprocess.Popen([sys.executable, "-c", {holder_code!r}], stdout=1)
+""",
         encoding="utf-8",
     )
-    holder_pid: int | None = None
+    holder: tuple[int, float] | None = None
     try:
-        async with connect(workdir, extra_paths=[noise], extra_env=holder_env) as session:
+        async with connect(workdir, extra_paths=[noise]) as session:
             chat_a, chat_b = chat_id, f"{chat_id}-b"
-            assert structured(await execute(session, chat_b, "kept = 'b'"))["ok"] is True
             assert structured(await execute(session, chat_a, "import os, threading, time"))["ok"] is True
             worker_pid = int(decode(await execute(session, chat_a, "os.getpid()")))
             await wait_until(holder_file.exists, message="holder to inherit the protocol pipe")
-            holder_pid = int(holder_file.read_text(encoding="utf-8"))
-            assert holder_pid != worker_pid
+            holder = live_process_identity(int(holder_file.read_text(encoding="ascii")))
+            assert holder[0] != worker_pid
+            assert structured(await execute(session, chat_b, "kept = 'b'"))["ok"] is True
 
-            assert (
-                structured(
-                    await execute(
-                        session,
-                        chat_a,
-                        "threading.Thread(target=lambda: (time.sleep(0.3), os._exit(3))).start()",
-                    )
-                )["ok"]
-                is True
+            trigger = (
+                "def exit_on_signal():\n"
+                f"    while not os.path.exists({str(exit_signal)!r}):\n"
+                "        time.sleep(0.01)\n"
+                "    os._exit(3)\n"
+                "threading.Thread(target=exit_on_signal, daemon=True).start()"
             )
+            assert structured(await execute(session, chat_a, trigger))["ok"] is True
+            exit_signal.touch()
             await wait_dead(worker_pid)
             # An EOF-only server would never notice: this writer holds the
             # protocol pipe. The direct-exit signal must reap the whole tree.
-            await wait_dead(holder_pid, timeout_seconds=10)
+            await wait_dead(*holder, timeout_seconds=10)
 
             started = asyncio.get_running_loop().time()
             fresh = await execute(session, chat_a, "import os" + chr(10) + "os.getpid()")
@@ -595,9 +652,12 @@ async def test_i04_idle_death_with_inherited_protocol_writer(workdir: Path, tmp_
             assert int(decode(fresh)) != worker_pid
             assert decode(await execute(session, chat_b, "kept")) == "b"
     finally:
-        if holder_pid is not None and process_alive(holder_pid):
-            with contextlib.suppress(Exception):
-                psutil.Process(holder_pid).kill()
+        if holder is not None:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                holder_process = psutil.Process(holder[0])
+                if holder_process.create_time() == holder[1]:
+                    holder_process.kill()
+                    holder_process.wait(timeout=5)
 
 
 async def test_e09_run_file_atlawire_offline_workflow(workdir: Path, chat_id: str) -> None:
@@ -656,7 +716,7 @@ async def test_e10_run_file_writes_plot_to_disk(workdir: Path, chat_id: str) -> 
         + chr(10)
         + "fig, ax = plt.subplots()"
         + chr(10)
-        + "ax.plot([0, 1, 2], [0, 1, 4])"
+        + "ax.plot([0, 1, 2], plot_points)"
         + chr(10)
         + "fig.savefig(out, dpi=80)"
         + chr(10)
@@ -665,6 +725,7 @@ async def test_e10_run_file_writes_plot_to_disk(workdir: Path, chat_id: str) -> 
         encoding="utf-8",
     )
     async with connect(workdir) as session:
+        pid = decode(await execute(session, chat_id, "import os\nplot_points = [0, 1, 4]\nos.getpid()"))
         result = await call(session, "repl_run_file", chat_id, file_path="plot.py")
         payload = structured(result)
         assert payload["ok"] is True, payload
@@ -672,8 +733,9 @@ async def test_e10_run_file_writes_plot_to_disk(workdir: Path, chat_id: str) -> 
         assert output.exists()
         assert output.read_bytes()[:8] == bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10])
 
-        pid = int(decode(await execute(session, chat_id, "import os" + chr(10) + "os.getpid()")))
-        assert pid > 0
+        state = await execute(session, chat_id, "(os.getpid(), plot_points, out.name)")
+        assert decode(state) == (pid, [0, 1, 4], "plot.png")
+        assert structured(state)["fresh_kernel"] is False
 
 
 async def test_run_file_errors_args_and_traceback(workdir: Path, chat_id: str) -> None:
@@ -737,3 +799,37 @@ async def test_run_file_errors_args_and_traceback(workdir: Path, chat_id: str) -
         timed = await call(session, "repl_run_file", chat_id, file_path="slow.py", timeout_seconds=0.5)
         assert failed(timed, "Timeout")["capture_complete"] is True
         assert decode(await execute(session, chat_id, "1 + 1")) == 2
+
+
+async def test_e11_locked_capture_directory_is_retried_later(workdir: Path, chat_id: str) -> None:
+    """A file open at stop must not cost the worker or its retry: release, then stop again."""
+    spool_root = workdir / "spool"
+    spool_root.mkdir()
+    b_chat = "chat-b-" + uuid.uuid4().hex
+    async with connect(
+        workdir,
+        extra_env={"TEMP": str(spool_root), "TMP": str(spool_root)},
+    ) as session:
+        a_pid = int(str(decode(await execute(session, chat_id, "import os" + chr(10) + "os.getpid()"))))
+        (spool,) = spool_root.glob("python-repl-mcp-*")
+        b_pid = int(str(decode(await execute(session, b_chat, "import os" + chr(10) + "os.getpid()"))))
+        blocked = spool / "locked-output.txt"
+        blocked.write_text("synthetic output", encoding="utf-8")
+        created = process_create_time(a_pid)
+        assert created is not None
+        held = blocked.open("rb")
+        try:
+            stopped = await call(session, "repl_stop", chat_id)
+            assert stopped.is_error is False
+            assert not process_alive(a_pid, created), "stop must acknowledge only after the worker exits"
+            assert held.readable() and blocked.is_file(), "the open handle must block deletion"
+        finally:
+            held.close()
+        assert spool.is_dir(), "the path must survive the locked stop"
+
+        retried = await call(session, "repl_stop", chat_id)
+        assert retried.is_error is False
+        assert not spool.exists(), "the second stop must retry the retained directory"
+        assert decode(await execute(session, b_chat, "7 * 6")) == 42
+        assert int(str(decode(await execute(session, b_chat, "os.getpid()")))) == b_pid
+    assert not spool.exists()

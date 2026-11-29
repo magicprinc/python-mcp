@@ -100,6 +100,7 @@ class Reply(_Frame):
     stdout: str = Field(default="", max_length=MAX_CAPTURE_CHARS)
     stderr: str = Field(default="", max_length=MAX_CAPTURE_CHARS)
     truncated: bool = False
+    capture_complete: bool = True
     error: WorkerError | None = None
 
     @field_validator("result", "stdout", "stderr")

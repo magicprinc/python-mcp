@@ -1,7 +1,7 @@
-# Agent handoff — python-repl-mcp 0.1.4
+# Agent handoff — python-repl-mcp 0.1.6
 
 Repository: <https://github.com/magicprinc/python-mcp>
-Release tag: `v0.1.4`
+Previous published version: `v0.1.4`
 Local checkout on this machine: `D:\REPO\github\python-mcp`
 
 This is the note to give another **local** agent. It explains what the server
@@ -20,30 +20,20 @@ re-reading data every call would be wasteful.
 
 ## Install from this repository
 
-`uv` is the standard installer here; use CPython 3.14.x. For evaluation,
-use a disposable checkout and its own venv:
+Use `uv` with CPython 3.14.x. From a disposable workspace, create its own
+venv and install the candidate wheel:
 
 ```powershell
-git clone https://github.com/magicprinc/python-mcp.git
-cd python-mcp
-git checkout v0.1.4
 uv venv --python 3.14 .venv
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
-uv pip install --python $python .
+uv pip install --python $python D:\REPO\github\python-mcp\target\0.1.6\python_repl_mcp-0.1.6-py3-none-any.whl
 & $python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
 Install into the interpreter that launches the server. Installing into a
 shared venv or changing a live host's wiring is a separate rollout step.
 
-Expected version: `0.1.4`.
-
-If the wheel is available, install it into the same isolated venv instead.
-Use the actual wheel path:
-
-```powershell
-uv pip install --python $python .\target\0.1.4\python_repl_mcp-0.1.4-py3-none-any.whl
-```
+Expected version: `0.1.6`.
 
 Requirements: Windows 10/11, CPython 3.14.x, `uv`, `mcp==2.3.0`,
 `pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its
@@ -155,7 +145,7 @@ already started by `repl_reset()`.
 5. `input()` and `getpass()` are not interactive. Both return `InputRequired`
    with the prompt. Ask in chat only for non-secret input. For a secret,
    use an approved local mechanism; keep it out of chat, cells and tool
-   arguments. The 0.1.4 `getpass()` response can still show generic input advice.
+   arguments.
 6. `repl_reset` gives a clean namespace; `repl_stop` releases the slot.
 7. `is_error=true` means the tool failed; `is_error=false, ok=false` is a normal
    Python execution report (exception/timeout/stopped).
@@ -221,19 +211,9 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
   expression, or `repl_reset()` for a clean interpreter.
 - Server diagnostics go to stderr; stdout is reserved for MCP JSON-RPC.
 
-## Verification receipt
+## Compatibility and rollback
 
-- `python -m pytest -q`: 105 passed
-- Ruff check/format, Pyright strict, Mypy strict: green
-- Installed shared-Python smoke: `41+1 -> 42`, then `x+2 -> 43`
-- OpenCode 2.4.2 host smoke: `python-repl` connected and `repl_execute`
-  returned `42`, then `43` in the same kernel; no shell/Jupyter used
-- The verified OpenCode configuration sets `"protocol": "2026-07-28"`.
-- Release tag: `v0.1.4`
-- Verified on CPython 3.14.10 in a venv with `PYTHONNOUSERSITE=1`
-- 0.1.4 fixes: base-interpreter bootstrap for Job Object containment, UTF-8
-  worker output, `getpass(..., echo_char=...)` support, and background cleanup
-  on ordinary idle exit. The file-read guard handles stop of an existing
-  slot; reset and stop before the first worker still have a race.
-- The [completion plan](docs/completion-plan.md) records the remaining host
-  acceptance and regression checks.
+Use the verification receipt next to the wheel for the exact source
+revision, SHA-256 and tested host versions. The OpenCode configuration
+sets `"protocol": "2026-07-28"`. For isolated rollback, reinstall the
+previous published `v0.1.4` wheel into the disposable venv.

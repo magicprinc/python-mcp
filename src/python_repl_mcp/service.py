@@ -9,7 +9,9 @@ accepted, so cancelling a caller cannot orphan a process.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+import logging
+import shutil
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -37,6 +39,8 @@ from python_repl_mcp.protocol import (
     encode_frame,
 )
 
+_LOGGER = logging.getLogger(__name__)
+
 
 class SlotState(StrEnum):
     STARTING = "starting"
@@ -54,14 +58,25 @@ class _Slot:
     generation: int = 0
 
 
+@dataclass(slots=True)
+class _Preflight:
+    """Identity marker shared by the file reads waiting on one session."""
+
+    waiters: int = 0
+
+
 class ReplService:
     """Owns the session map and every worker process behind it."""
 
     def __init__(self, config: Config) -> None:
         self._config = config
         self._slots: dict[str, _Slot] = {}
+        self._preflights: dict[str, _Preflight] = {}
         self._closed = False
         self._tasks: set[asyncio.Task[object]] = set()
+        # A directory can stay locked after its stop returns.  Keep only its
+        # path, bounded like the slots, so a later lifecycle call can retry.
+        self._retained_spools: set[Path] = set()
 
     @property
     def closed(self) -> bool:
@@ -96,6 +111,13 @@ class ReplService:
         admitted_lifecycle = slot.lifecycle
         admitted_kernel = slot.kernel
         self._check_not_busy(slot)
+        prepare: Callable[[Kernel], None] | None = None
+        if file_mode:
+
+            def prepare_request(kernel: Kernel) -> None:
+                kernel.prepare_file_request(code, filename=filename, argv=argv)
+
+            prepare = prepare_request
         hooks = self._config.hooks
         if hooks is not None and hooks.execution_waiting is not None and slot.lock.locked():
             await hooks.execution_waiting(session_id)
@@ -110,7 +132,20 @@ class ReplService:
                 raise StaleWorker("a lifecycle operation replaced the worker")
             self._check_not_busy(slot)
             try:
-                await self._ensure_ready(slot)
+                await self._ensure_ready(slot, prepare)
+            except KernelStartError as exc:
+                self._discard_unstarted(slot, generation)
+                raise StartupFailed(str(exc)) from exc
+            except ProtocolError as exc:
+                self._discard_unstarted(slot, generation)
+                raise FileError("file and arguments exceed the private frame limit") from exc
+            except asyncio.CancelledError:
+                # Only a confirmed-closed admitted kernel may be reaped.  A
+                # starting kernel is shared with later callers and must keep
+                # starting after this waiter is cancelled.
+                if admitted_kernel.is_closed:
+                    self._reap(slot, admitted_kernel)
+                raise
             except ReplError:
                 if (
                     created
@@ -119,6 +154,8 @@ class ReplService:
                     and not self._lifecycle_active(slot)
                     and slot.kernel.is_closed
                 ):
+                    self._queue_retired_spool(admitted_kernel)
+                    self._retry_retained_spools()
                     self._remove(slot)
                 raise
             if slot.generation != generation or self._lifecycle_active(slot):
@@ -153,30 +190,35 @@ class ReplService:
         """Read one script before any worker is started, then run it in the chat namespace."""
         self._check_open()
         admitted = self._slots.get(session_id)
-        path = await asyncio.to_thread(self._resolve_script, file_path)
-        source = await asyncio.to_thread(self._read_script, path)
-        if admitted is not None and self._slots.get(session_id) is not admitted:
-            raise StaleWorker("the worker was stopped or replaced while the file was read")
-        if len(arguments) > MAX_ARGV - 1:
-            raise FileError(f"more than {MAX_ARGV - 1} script arguments were supplied")
-        for argument in arguments:
-            if len(argument) > MAX_ARG_CHARS:
-                raise FileError("a script argument exceeds the size limit")
-        placeholder = "x" * 2048
+        preflight = self._register_preflight(session_id)
         try:
-            encode_frame(
-                Request(
-                    id=0,
-                    code=source or "\n",
-                    stdout=placeholder,
-                    stderr=placeholder,
-                    mode="file",
-                    filename=str(path),
-                    argv=[str(path), *arguments],
+            path = await asyncio.to_thread(self._resolve_script, file_path)
+            source = await asyncio.to_thread(self._read_script, path)
+            if admitted is not None and self._slots.get(session_id) is not admitted:
+                raise StaleWorker("the worker was stopped or replaced while the file was read")
+            if len(arguments) > MAX_ARGV - 1:
+                raise FileError(f"more than {MAX_ARGV - 1} script arguments were supplied")
+            for argument in arguments:
+                if len(argument) > MAX_ARG_CHARS:
+                    raise FileError("a script argument exceeds the size limit")
+            try:
+                encode_frame(
+                    Request(
+                        id=0,
+                        code=source or "\n",
+                        stdout="",
+                        stderr="",
+                        mode="file",
+                        filename=str(path),
+                        argv=[str(path), *arguments],
+                    )
                 )
-            )
-        except ProtocolError as exc:
-            raise FileError("file and arguments exceed the private frame limit") from exc
+            except ProtocolError as exc:
+                raise FileError("file and arguments exceed the private frame limit") from exc
+            if self._preflights.get(session_id) is not preflight:
+                raise StaleWorker("a stop or reset replaced the file read")
+        finally:
+            self._release_preflight(session_id, preflight)
         outcome = await self.execute(
             session_id,
             source or "\n",
@@ -216,14 +258,21 @@ class ReplService:
         self._check_open()
         slot = self._slots.get(session_id) or self._reserve(session_id)
         self._check_not_busy(slot)
+        self._invalidate_preflights(session_id)
         await asyncio.shield(self._start_lifecycle(slot, self._do_reset(slot)))
 
     async def stop(self, session_id: str) -> None:
         self._check_open()
         slot = self._slots.get(session_id)
         if slot is None:
+            # Accepted even without a worker: a read that started earlier still
+            # belongs to a chat that has now been asked to stop, and a directory
+            # left by an earlier worker gets its one retry here.
+            self._invalidate_preflights(session_id)
+            self._retry_retained_spools()
             return
         self._check_not_busy(slot)
+        self._invalidate_preflights(session_id)
         await asyncio.shield(self._start_lifecycle(slot, self._do_stop(slot)))
 
     async def _do_reset(self, slot: _Slot) -> None:
@@ -239,6 +288,9 @@ class ReplService:
             slot.lifecycle = None
 
     async def _do_stop(self, slot: _Slot) -> None:
+        # Only paths pending before this call are eligible; a path this stop
+        # leaves behind waits for the next explicit stop.
+        pending = set(self._retained_spools)
         try:
             slot.state = SlotState.CLOSING
             slot.generation += 1
@@ -248,20 +300,29 @@ class ReplService:
                 # Defensive: a replacement must never survive a stop.
                 await self._retire(slot)
             self._remove(slot)
+            self._retry_retained_spools(pending)
         finally:
             slot.lifecycle = None
 
     async def _retire(self, slot: _Slot) -> None:
         kernel = slot.kernel
         kernel.request_close()
+        confirmed = False
         try:
             await asyncio.shield(kernel.close())
+            confirmed = True
         except CleanupIncomplete:
             raise
         except Exception as exc:
             raise CleanupIncomplete(f"worker cleanup failed: {exc}") from exc
         finally:
             kernel.dispose()
+            # An unconfirmed tree still owns its files; only a clean close hands
+            # the failed path to the service for a later retry.
+            if confirmed:
+                retired = kernel.take_retired_spool()
+                if retired is not None:
+                    self._retain_spool(retired)
 
     # -- shutdown ----------------------------------------------------------
 
@@ -270,6 +331,9 @@ class ReplService:
             return
         self._closed = True
         slots = list(self._slots.values())
+        # Capture the paths pending at admission; a failure during shutdown is
+        # not retried here and could otherwise be lost with the kernel objects.
+        known = set(self._retained_spools)
         # Every owned tree starts terminating before the lifespan's first await.
         for slot in slots:
             slot.kernel.request_close()
@@ -283,9 +347,31 @@ class ReplService:
             for slot in slots:
                 slot.kernel.force_release()
             self._slots.clear()
+            self._retry_retained_spools(known, keep_failures=False)
             await asyncio.sleep(0)
 
     # -- internals ---------------------------------------------------------
+
+    def _retain_spool(self, path: Path) -> None:
+        """Keep only a failed path, bounded like slots; never retain a worker."""
+        self._retained_spools.add(path)
+        while len(self._retained_spools) > self._config.max_sessions:
+            dropped = self._retained_spools.pop()
+            _LOGGER.warning("too many pending REPL capture directories; forgetting %s", dropped.name)
+
+    def _retry_retained_spools(self, paths: set[Path] | None = None, *, keep_failures: bool = True) -> None:
+        """Retry each claimed path once; a failure stays pending unless this is the last chance."""
+        pending = set(self._retained_spools) if paths is None else paths
+        self._retained_spools -= pending
+        for path in sorted(pending):
+            try:
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                _LOGGER.warning("could not remove REPL capture directory %s (%s)", path.name, type(exc).__name__)
+                if keep_failures:
+                    self._retain_spool(path)
 
     def _new_kernel(self, session_id: str) -> Kernel:
         return Kernel(session_id=session_id, config=self._config, on_dead=self._kernel_lost)
@@ -305,41 +391,60 @@ class ReplService:
         self._slots[session_id] = slot
         return slot
 
-    async def _ensure_ready(self, slot: _Slot) -> None:
+    def _register_preflight(self, session_id: str) -> _Preflight:
+        """Join the session's current file-read batch; the caller releases it in ``finally``."""
+        marker = self._preflights.get(session_id)
+        if marker is None:
+            marker = _Preflight()
+            self._preflights[session_id] = marker
+        marker.waiters += 1
+        return marker
+
+    def _release_preflight(self, session_id: str, marker: _Preflight) -> None:
+        marker.waiters -= 1
+        if marker.waiters == 0 and self._preflights.get(session_id) is marker:
+            del self._preflights[session_id]
+
+    def _invalidate_preflights(self, session_id: str) -> None:
+        """Cut off the reads accepted before this lifecycle call.
+
+        The marker is removed, not mutated, so a read that starts later owns a
+        fresh marker while older waiters can only release their own object.
+        """
+        self._preflights.pop(session_id, None)
+
+    async def _ensure_ready(self, slot: _Slot, prepare: Callable[[Kernel], None] | None = None) -> None:
         kernel = slot.kernel
-        if kernel.is_ready:
-            slot.state = SlotState.READY
-            return
-        if kernel.is_closed:
+        start = kernel.start_task
+        if kernel.is_closed or (
+            start is not None
+            and start.done()
+            and (start.cancelled() or start.exception() is not None or not kernel.is_ready)
+        ):
+            # One selection point: retire the old worker and install a clean,
+            # not-yet-started kernel; the caller prepares it exactly once.
             await self._retire(slot)
             self._check_open()
             self._ensure_current(slot)
-            kernel = await self._replace(slot)
+            kernel = self._replace(slot)
 
-        start = kernel.start_task
-        if start is None:
-            await self._start_kernel(slot, kernel)
-        elif not start.done():
-            await self._await_start(slot, kernel, start)
-        else:
-            failed = start.cancelled() or start.exception() is not None
-            if failed or not kernel.is_ready:
-                # A previous attempt failed or the worker died while idle; this
-                # call is an explicit retry and starts from a clean kernel.
-                await self._retire(slot)
-                self._check_open()
-                self._ensure_current(slot)
-                kernel = await self._replace(slot)
+        if prepare is not None:
+            prepare(kernel)
+        if not kernel.is_ready:
+            start = kernel.start_task
+            if start is None:
+                await self._start_kernel(slot, kernel)
+            elif not start.done():
+                await self._await_start(slot, kernel, start)
 
         if slot.kernel is not kernel or not kernel.is_ready:
             raise StaleWorker("the worker was replaced while this call waited")
         slot.state = SlotState.READY
 
-    async def _replace(self, slot: _Slot) -> Kernel:
+    def _replace(self, slot: _Slot) -> Kernel:
         self._check_open()
         kernel = self._new_kernel(slot.session_id)
         slot.kernel = kernel
-        await self._start_kernel(slot, kernel)
         return kernel
 
     async def _start_kernel(self, slot: _Slot, kernel: Kernel) -> None:
@@ -383,6 +488,8 @@ class ReplService:
             return
         if kernel.is_closed:
             self._remove(slot)
+            self._queue_retired_spool(kernel)
+            self._retry_retained_spools()
         elif not kernel.is_ready:
             slot.state = SlotState.CLOSING
             if not background and not kernel.is_closed:
@@ -412,6 +519,13 @@ class ReplService:
             and kernel.is_closed
         ):
             self._remove(slot)
+            self._queue_retired_spool(kernel)
+            self._retry_retained_spools()
+
+    def _queue_retired_spool(self, kernel: Kernel) -> None:
+        retired = kernel.take_retired_spool()
+        if retired is not None:
+            self._retain_spool(retired)
 
     def _start_lifecycle(self, slot: _Slot, operation: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         task = asyncio.get_running_loop().create_task(operation)
@@ -446,6 +560,19 @@ class ReplService:
     @staticmethod
     def _lifecycle_active(slot: _Slot) -> bool:
         return slot.lifecycle is not None and not slot.lifecycle.done()
+
+    def _discard_unstarted(self, slot: _Slot, generation: int) -> None:
+        """Drop a current unstarted slot after preparation rejected the request."""
+        kernel = slot.kernel
+        if self._slots.get(slot.session_id) is not slot or slot.generation != generation:
+            return
+        if self._lifecycle_active(slot):
+            return
+        if kernel.start_task is not None or kernel.is_ready or kernel.is_closed:
+            return
+        kernel.dispose()
+        self._queue_retired_spool(kernel)
+        self._remove(slot)
 
     def _remove(self, slot: _Slot) -> None:
         if self._slots.get(slot.session_id) is slot:

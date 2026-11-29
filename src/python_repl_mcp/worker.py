@@ -259,12 +259,17 @@ def _run_cell(
         exec(compiled, namespace)  # nosec B102
     except _InputRequired as exc:
         prompt = _cap(exc.prompt, 500)
-        message = _cap(
-            f"{exc.kind}() requested {prompt!r}; this server has no TTY. "
-            "Ask the user in chat and re-run with the value as an argument or "
-            "literal. For secure input use a file/env or a visible terminal.",
-            MAX_MESSAGE_CHARS,
-        )
+        if exc.kind == "getpass":
+            guidance = (
+                "Use an approved local mechanism (an environment variable or a local "
+                "file) and keep the secret out of chat, Python cells and tool arguments."
+            )
+        else:
+            guidance = (
+                "Ask the user in chat only for non-secret input and re-run with the value "
+                "as an argument or literal. For secrets use an approved local mechanism."
+            )
+        message = _cap(f"{exc.kind}() requested {prompt!r}; this server has no TTY. {guidance}", MAX_MESSAGE_CHARS)
         return None, WorkerError(type="InputRequired", message=message)
     except BaseException as exc:
         # Drop this helper's own frame so the report starts at the cell/file.
@@ -326,20 +331,20 @@ def _open_capture(path: str) -> int:
     return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY, 0o600)
 
 
-def _snapshot(path: str) -> tuple[str, bool]:
-    """Bounded, sanitised snapshot taken before the reply is written."""
+def _snapshot(path: str) -> tuple[str, bool, bool]:
+    """Bounded, sanitised snapshot; third value says whether the file was readable."""
     try:
         with open(path, "rb") as handle:
             data = handle.read(CAPTURE_BYTES + 1)
     except OSError:
-        return "", False
+        return "", False, False
     truncated = len(data) > CAPTURE_BYTES
     if truncated:
         data = data[:CAPTURE_BYTES]
     text = data.decode("utf-8", "replace")
     if len(text) > MAX_CAPTURE_CHARS:
-        return text[:MAX_CAPTURE_CHARS], True
-    return text, truncated
+        return text[:MAX_CAPTURE_CHARS], True, True
+    return text, truncated, True
 
 
 def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
@@ -354,6 +359,7 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
         return Reply(
             id=request.id,
             ok=False,
+            capture_complete=False,
             error=WorkerError(
                 type="CaptureError",
                 message="the worker could not create its capture files",
@@ -383,9 +389,10 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
     finally:
         os.close(out_fd)
         os.close(err_fd)
-    stdout, stdout_cut = _snapshot(request.stdout)
-    stderr, stderr_cut = _snapshot(request.stderr)
+    stdout, stdout_cut, stdout_ok = _snapshot(request.stdout)
+    stderr, stderr_cut, stderr_ok = _snapshot(request.stderr)
     truncated = stdout_cut or stderr_cut
+    capture_complete = stdout_ok and stderr_ok
     if error is not None:
         return Reply(
             id=request.id,
@@ -394,6 +401,7 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
             stdout=stdout,
             stderr=stderr,
             truncated=truncated,
+            capture_complete=capture_complete,
             error=error,
         )
     return Reply(
@@ -403,6 +411,7 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
         stdout=stdout,
         stderr=stderr,
         truncated=truncated,
+        capture_complete=capture_complete,
     )
 
 
@@ -413,6 +422,7 @@ def _encode_reply(reply: Reply) -> bytes:
         fallback = Reply(
             id=reply.id,
             ok=False,
+            capture_complete=False,
             error=WorkerError(type="InternalError", message="the worker could not encode its reply"),
         )
         return encode_frame(fallback)
@@ -459,6 +469,7 @@ def main() -> int:
                     reply = Reply(
                         id=request.id,
                         ok=False,
+                        capture_complete=False,
                         error=WorkerError(
                             type="InternalError",
                             message="the worker could not format its reply",

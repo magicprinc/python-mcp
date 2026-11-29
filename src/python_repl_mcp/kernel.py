@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import shutil
 import subprocess  # nosec B404
 import sys
@@ -49,6 +50,7 @@ _EXIT_GRACE_SECONDS: Final = 0.25
 _POLL_SECONDS: Final = 0.02
 _PACKAGE_ROOT: Final = Path(__file__).resolve().parent.parent
 _LAUNCHER: Final = Path(__file__).resolve().with_name("launcher.py")
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +123,7 @@ class Kernel:
         self._spawn_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
         self._exit_grace: asyncio.TimerHandle | None = None
+        self._retired_spool: Path | None = None
 
     @property
     def cell_count(self) -> int:
@@ -166,7 +169,8 @@ class Kernel:
             raise exc
 
     async def _spawn(self) -> None:
-        self._tempdir = Path(tempfile.mkdtemp(prefix="python-repl-mcp-"))
+        if self._tempdir is None:
+            self._tempdir = Path(tempfile.mkdtemp(prefix="python-repl-mcp-"))
         self._job = Job()
         # A venv ``python.exe`` is a redirector that forks the real interpreter
         # before the job assignment, so the tree would start outside the job.
@@ -344,9 +348,55 @@ class Kernel:
         self._dead = True
         self._settle_ready(Failure("protocol", message))
         self._fail_pending(Failure("protocol", message))
+        # Report before request_close marks the kernel closing: an idle owner
+        # must still see the fault and start the shared retirement.
+        self._notify_dead()
         self.request_close()
 
     # -- execution ---------------------------------------------------------
+
+    def prepare_file_request(self, code: str, *, filename: str, argv: list[str] | None) -> None:
+        """Reserve the spool and prove the exact file request fits before any start."""
+        if self._tempdir is None:
+            try:
+                self._tempdir = Path(tempfile.mkdtemp(prefix="python-repl-mcp-"))
+            except OSError as exc:
+                raise KernelStartError("the worker capture spool could not be created") from exc
+        cell = self._cell + 1
+        out_path = self._tempdir / f"cell-{cell}-stdout.txt"
+        err_path = self._tempdir / f"cell-{cell}-stderr.txt"
+        encode_frame(
+            self._build_request(
+                self._next_id,
+                out_path,
+                err_path,
+                code,
+                filename=filename,
+                argv=argv,
+                file_mode=True,
+            )
+        )
+
+    @staticmethod
+    def _build_request(
+        request_id: int,
+        out_path: Path,
+        err_path: Path,
+        code: str,
+        *,
+        filename: str,
+        argv: list[str] | None,
+        file_mode: bool,
+    ) -> Request:
+        return Request(
+            id=request_id,
+            code=code,
+            stdout=str(out_path),
+            stderr=str(err_path),
+            mode="file" if file_mode else "cell",
+            filename=filename,
+            argv=argv or [],
+        )
 
     async def execute(
         self,
@@ -375,19 +425,16 @@ class Kernel:
             raise KernelNotReady("worker request pipe is closed")
         writer = cast(asyncio.WriteTransport, gate)
         try:
-            writer.write(
-                encode_frame(
-                    Request(
-                        id=request_id,
-                        code=code,
-                        stdout=str(out_path),
-                        stderr=str(err_path),
-                        mode="file" if file_mode else "cell",
-                        filename=filename,
-                        argv=argv or [],
-                    )
-                )
+            request = self._build_request(
+                request_id,
+                out_path,
+                err_path,
+                code,
+                filename=filename,
+                argv=argv,
+                file_mode=file_mode,
             )
+            writer.write(encode_frame(request))
             outcome = await asyncio.wait_for(asyncio.shield(future), timeout_seconds)
         except TimeoutError:
             self._fail_pending(Failure("timeout", f"cell exceeded {timeout_seconds:g} s"))
@@ -419,6 +466,7 @@ class Kernel:
                     stderr=outcome.stderr,
                     result=outcome.result,
                     truncated=outcome.truncated,
+                    capture_complete=outcome.capture_complete,
                     fresh_kernel=fresh,
                 )
             error = outcome.error
@@ -427,6 +475,7 @@ class Kernel:
                 stdout=outcome.stdout,
                 stderr=outcome.stderr,
                 truncated=outcome.truncated,
+                capture_complete=outcome.capture_complete,
                 fresh_kernel=fresh,
                 error_code="InputRequired" if error is not None and error.type == "InputRequired" else "ExecutionError",
                 error_message=error.message if error is not None else "execution failed",
@@ -451,28 +500,25 @@ class Kernel:
         )
 
     async def _close_and_capture(self) -> Capture:
-        complete = True
-        try:
+        with contextlib.suppress(CleanupIncomplete):
             await asyncio.shield(self.close())
-        except CleanupIncomplete:
-            complete = False
         capture = self._last_capture
         if capture is None and self._cell_paths is not None:
-            capture = self._read_capture(*self._cell_paths)
+            capture = self._read_capture(*self._cell_paths, confirmed=False)
         if capture is None:
-            capture = Capture(stdout="", stderr="", truncated=False)
+            capture = Capture(stdout="", stderr="", truncated=False, complete=False)
         self.dispose()
-        return Capture(
-            stdout=capture.stdout,
-            stderr=capture.stderr,
-            truncated=capture.truncated,
-            complete=complete,
-        )
+        return capture
 
-    def _read_capture(self, out_path: Path, err_path: Path) -> Capture:
-        stdout, stdout_cut = _read_stream(out_path)
-        stderr, stderr_cut = _read_stream(err_path)
-        return Capture(stdout=stdout, stderr=stderr, truncated=stdout_cut or stderr_cut)
+    def _read_capture(self, out_path: Path, err_path: Path, *, confirmed: bool) -> Capture:
+        stdout, stdout_cut, stdout_ok = _read_stream(out_path)
+        stderr, stderr_cut, stderr_ok = _read_stream(err_path)
+        return Capture(
+            stdout=stdout,
+            stderr=stderr,
+            truncated=stdout_cut or stderr_cut,
+            complete=confirmed and stdout_ok and stderr_ok,
+        )
 
     # -- shutdown ----------------------------------------------------------
 
@@ -505,13 +551,18 @@ class Kernel:
             # A completed rollback is rechecked against the native tree below.
             except Exception:  # nosec B110
                 pass
+        exit_confirmed = False
         try:
             await self._confirm_exit()
+            # A lifespan sweep may have released this kernel while confirmation
+            # was suspended; only a synchronous not-closed check proves drain.
+            exit_confirmed = not self._closed
             self._release()
         finally:
-            # Preserve readable spools even when cleanup accounting fails.
+            # The snapshot is tagged where it is taken: readable streams and
+            # confirmed cleanup are both required for a complete capture.
             if self._cell_paths is not None and self._last_capture is None:
-                self._last_capture = self._read_capture(*self._cell_paths)
+                self._last_capture = self._read_capture(*self._cell_paths, confirmed=exit_confirmed)
             self.dispose()
         # Let the transport deliver connection_lost before the loop may end.
         await asyncio.sleep(0)
@@ -583,9 +634,29 @@ class Kernel:
         self.dispose()
 
     def dispose(self) -> None:
-        path, self._tempdir = self._tempdir, None
+        """Delete the capture directory now; a locked path is retained for the service."""
+        path = self._tempdir
+        if path is None:
+            return
+        if self._retired_spool == path:
+            return
+        self._retired_spool = None
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _LOGGER.warning("could not remove REPL capture directory %s (%s)", path.name, type(exc).__name__)
+            self._retired_spool = path
+            return
+        self._tempdir = None
+
+    def take_retired_spool(self) -> Path | None:
+        """Release a directory left by a retired worker to its service owner."""
+        path, self._retired_spool = self._retired_spool, None
         if path is not None:
-            shutil.rmtree(path, ignore_errors=True)
+            self._tempdir = None
+        return path
 
 
 def _failure_report(failure: Failure) -> tuple[str, str]:
@@ -608,16 +679,17 @@ def _remove_quietly(path: Path) -> None:
         path.unlink()
 
 
-def _read_stream(path: Path) -> tuple[str, bool]:
+def _read_stream(path: Path) -> tuple[str, bool, bool]:
+    """Bounded text, truncation, and whether the capture file was readable."""
     try:
         with path.open("rb") as handle:
             data = handle.read(CAPTURE_BYTES + 1)
     except OSError:
-        return "", False
+        return "", False, False
     truncated = len(data) > CAPTURE_BYTES
     if truncated:
         data = data[:CAPTURE_BYTES]
     text = data.decode("utf-8", "replace")
     if len(text) > MAX_CAPTURE_CHARS:
-        return text[:MAX_CAPTURE_CHARS], True
-    return text, truncated
+        return text[:MAX_CAPTURE_CHARS], True, True
+    return text, truncated, True
