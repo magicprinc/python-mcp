@@ -1934,11 +1934,13 @@ async def test_locked_capture_directory_is_reported_and_can_be_retried(workdir: 
         capture.write_text("synthetic output", encoding="utf-8")
         try:
             held = capture.open("rb")
-            await service.stop("a")
-            assert kernel.is_closed
-            assert capture.is_file(), "the open Windows handle must block deletion"
-            assert (await service.execute("b", "42", 10)).ok, "file cleanup must not retain worker capacity"
-            held.close()
+            try:
+                await service.stop("a")
+                assert kernel.is_closed
+                assert capture.is_file(), "the open Windows handle must block deletion"
+                assert (await service.execute("b", "42", 10)).ok, "file cleanup must not retain worker capacity"
+            finally:
+                held.close()
             await service.stop("a")
             assert not spool.exists(), "the next stop must retry the service-owned path"
         finally:
@@ -1949,9 +1951,19 @@ async def test_locked_capture_directory_is_reported_and_can_be_retried(workdir: 
 
 async def test_shutdown_retries_a_directory_pending_at_admission(workdir: Path) -> None:
     service = await start_service(workdir)
-    spool = workdir / "pending-capture"
-    spool.mkdir()
-    (spool / "locked-output.txt").write_text("synthetic output", encoding="utf-8")
-    service._retained_spools.add(spool)  # pyright: ignore[reportPrivateUsage]
-    await service.close()
-    assert not spool.exists(), "normal shutdown must retry the path it accepted"
+    spool: Path | None = None
+    try:
+        assert (await service.execute("a", "42", 10)).ok
+        spool = service._slots["a"].kernel._tempdir
+        assert spool is not None
+        capture = spool / "locked-output.txt"
+        capture.write_text("synthetic output", encoding="utf-8")
+        held = capture.open("rb")
+        try:
+            await service.stop("a")
+            assert spool.is_dir(), "a locked stop must leave the path for shutdown"
+        finally:
+            held.close()
+    finally:
+        await service.close()
+    assert spool is not None and not spool.exists(), "normal shutdown must retry a path left by an earlier stop"

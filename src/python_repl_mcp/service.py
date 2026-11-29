@@ -154,6 +154,8 @@ class ReplService:
                     and not self._lifecycle_active(slot)
                     and slot.kernel.is_closed
                 ):
+                    self._queue_retired_spool(admitted_kernel)
+                    self._retry_retained_spools()
                     self._remove(slot)
                 raise
             if slot.generation != generation or self._lifecycle_active(slot):
@@ -286,6 +288,9 @@ class ReplService:
             slot.lifecycle = None
 
     async def _do_stop(self, slot: _Slot) -> None:
+        # Only paths pending before this call are eligible; a path this stop
+        # leaves behind waits for the next explicit stop.
+        pending = set(self._retained_spools)
         try:
             slot.state = SlotState.CLOSING
             slot.generation += 1
@@ -295,24 +300,29 @@ class ReplService:
                 # Defensive: a replacement must never survive a stop.
                 await self._retire(slot)
             self._remove(slot)
-            self._retry_retained_spools()
+            self._retry_retained_spools(pending)
         finally:
             slot.lifecycle = None
 
     async def _retire(self, slot: _Slot) -> None:
         kernel = slot.kernel
         kernel.request_close()
+        confirmed = False
         try:
             await asyncio.shield(kernel.close())
+            confirmed = True
         except CleanupIncomplete:
             raise
         except Exception as exc:
             raise CleanupIncomplete(f"worker cleanup failed: {exc}") from exc
         finally:
             kernel.dispose()
-            retired = kernel.take_retired_spool()
-            if retired is not None:
-                self._retain_spool(retired)
+            # An unconfirmed tree still owns its files; only a clean close hands
+            # the failed path to the service for a later retry.
+            if confirmed:
+                retired = kernel.take_retired_spool()
+                if retired is not None:
+                    self._retain_spool(retired)
 
     # -- shutdown ----------------------------------------------------------
 
@@ -337,7 +347,7 @@ class ReplService:
             for slot in slots:
                 slot.kernel.force_release()
             self._slots.clear()
-            self._retry_retained_spools(known)
+            self._retry_retained_spools(known, keep_failures=False)
             await asyncio.sleep(0)
 
     # -- internals ---------------------------------------------------------
@@ -349,11 +359,10 @@ class ReplService:
             dropped = self._retained_spools.pop()
             _LOGGER.warning("too many pending REPL capture directories; forgetting %s", dropped.name)
 
-    def _retry_retained_spools(self, paths: set[Path] | None = None) -> set[Path]:
-        """Retry each pending path at most once and keep the still-locked ones."""
+    def _retry_retained_spools(self, paths: set[Path] | None = None, *, keep_failures: bool = True) -> None:
+        """Retry each claimed path once; a failure stays pending unless this is the last chance."""
         pending = set(self._retained_spools) if paths is None else paths
         self._retained_spools -= pending
-        kept: set[Path] = set()
         for path in sorted(pending):
             try:
                 shutil.rmtree(path)
@@ -361,9 +370,8 @@ class ReplService:
                 continue
             except OSError as exc:
                 _LOGGER.warning("could not remove REPL capture directory %s (%s)", path.name, type(exc).__name__)
-                kept.add(path)
-        self._retained_spools |= kept
-        return kept
+                if keep_failures:
+                    self._retain_spool(path)
 
     def _new_kernel(self, session_id: str) -> Kernel:
         return Kernel(session_id=session_id, config=self._config, on_dead=self._kernel_lost)

@@ -654,6 +654,8 @@ class Kernel:
     def take_retired_spool(self) -> Path | None:
         """Release a directory left by a retired worker to its service owner."""
         path, self._retired_spool = self._retired_spool, None
+        if path is not None:
+            self._tempdir = None
         return path
 
 

@@ -815,12 +815,16 @@ async def test_e11_locked_capture_directory_is_retried_later(workdir: Path, chat
         b_pid = int(str(decode(await execute(session, b_chat, "import os" + chr(10) + "os.getpid()"))))
         blocked = spool / "locked-output.txt"
         blocked.write_text("synthetic output", encoding="utf-8")
+        created = process_create_time(a_pid)
+        assert created is not None
         held = blocked.open("rb")
-        stopped = await call(session, "repl_stop", chat_id)
-        assert stopped.is_error is False
-        await wait_dead(a_pid)
-        assert held.readable() and blocked.is_file(), "the open handle must block deletion"
-        held.close()
+        try:
+            stopped = await call(session, "repl_stop", chat_id)
+            assert stopped.is_error is False
+            assert not process_alive(a_pid, created), "stop must acknowledge only after the worker exits"
+            assert held.readable() and blocked.is_file(), "the open handle must block deletion"
+        finally:
+            held.close()
         assert spool.is_dir(), "the path must survive the locked stop"
 
         retried = await call(session, "repl_stop", chat_id)
