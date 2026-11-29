@@ -1,18 +1,18 @@
 # Python REPL MCP
 
-**Revision 6 · proposed · Windows / OpenCode · 2026-11-27**
+**Design revision 6 · Windows / OpenCode baseline**
 
-One local MCP stdio server keeps one Python subprocess per active OpenCode chat.
-The interpreter starts on the first execution and keeps its namespace in memory.
+One local MCP stdio server keeps one Python interpreter per active OpenCode chat.
+It starts on first execution or explicit reset and keeps its namespace in memory.
 The agent sends complete Python cells and gets a structured result. The benefit is
 reusing imports, helpers and data; a Python process still runs, and no end-to-end
 speedup has been measured. A typical AtlaWire workflow reads once, then filters
 and joins in memory. AtlaWire's public `get_json`/`request_json` open an HTTP client
 per call; this project does not change that or handle Atlassian credentials.
 
-[Owner requirements](.planning/2611270215_python-repl-mcp/GOAL.md) ·
-[Implementation handoff](.planning/2611270215_python-repl-mcp/task_plan.md) ·
-[Legacy and review evidence](.planning/2611270215_python-repl-mcp/findings.md)
+This document describes the baseline design and intended behavior. The
+[local completion plan](docs/completion-plan.md) records known deviations,
+remaining host acceptance and the scope of notification work.
 
 ## 1. Migration
 
@@ -31,7 +31,7 @@ selected data and reusable `.py` files explicitly before switching if needed.
 
 ## 2. Public contract
 
-Target CPython 3.14+ (acceptance host: 3.14.10), libraries in the server
+Target CPython 3.14.x (acceptance host: 3.14.10), libraries in the server
 interpreter/venv (user-site when enabled), installed with `uv` (or `pip`), native Windows; default OpenCode stdio interoperability. Use the official
 `mcp` 2.3.0 `MCPServer` and its Pydantic dependency. OpenCode v2.4.2 is installed;
 its [MCP documentation](https://opencode.ai/docs/mcp-servers#context) specifies
@@ -48,8 +48,9 @@ the per-process `"default"` key. Validate a bounded, nonempty string, treat it a
 an opaque key and use it only in `dict[str, KernelHandle]`. It is absent from tool
 schemas, paths and diagnostics. Present but invalid metadata fails closed with
 `MissingSession`; an absent key uses the fallback. Hosts without per-call
-metadata must set a unique environment value per chat or run one server process
-per chat, otherwise they share the `"default"` interpreter.
+metadata need one long-lived server process per chat for isolation.
+`PYTHON_REPL_MCP_SESSION` can name a process's session, but cannot
+distinguish chats using the same process.
 
 | Tool | Inputs exposed to the model | Successful effect |
 |---|---|---|
@@ -104,10 +105,10 @@ namespace, cell evaluation and fd capture. Keep Windows handle code in a small
   server interpreter (passed to the launcher as an argument), `-P -u`, verified
   package path, the interpreter's site-packages and `PYTHONIOENCODING=utf-8`;
   user-site remains available only when enabled.
-  The launcher passes fd 0/1/2 explicitly and waits on the worker's process
-  handle (`Popen.wait()`), then exits with its status. It never waits for pipe
-  EOF. Release the temporary Win32 process handle used for job assignment
-  immediately after the assignment attempt. Assignment failure closes the gate,
+  The launcher passes fd 0/1 explicitly, suppresses startup stderr and waits
+  on the worker's process handle (`Popen.wait()`), then exits with its status.
+  It never waits for pipe EOF. Release the temporary Win32 process handle used
+  for job assignment immediately after the attempt. Assignment failure closes the gate,
   terminates/reaps the unassigned launcher and fails start.
 - The native spawn step is a service-owned task, separate from the readiness
   wait. Request cancellation or timeout cannot cancel the spawn owner. If close

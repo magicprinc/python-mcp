@@ -11,7 +11,7 @@ does, how to install it, how to wire it into OpenCode, and how to use the tools.
 
 A stdio MCP server that keeps **one persistent CPython interpreter per OpenCode
 chat**. Imports, variables, open DuckDB/SQLite connections, pandas data and
-helpers survive between tool calls. A chat that never executes starts nothing.
+helpers survive between tool calls. Connecting to the server starts no worker.
 It is not a sandbox: cells run with the user's privileges.
 
 Use it for stateful Python work, data analysis, in-memory DuckDB/SQLite,
@@ -20,29 +20,32 @@ re-reading data every call would be wasteful.
 
 ## Install from this repository
 
-`uv` is the standard installer here; Python 3.14+ is required.
+`uv` is the standard installer here; use CPython 3.14.x. For evaluation,
+use a disposable checkout and its own venv:
 
 ```powershell
 git clone https://github.com/magicprinc/python-mcp.git
 cd python-mcp
 git checkout v0.1.4
-uv pip install --python C:\Z\py\.venv\Scripts\python.exe .
-C:\Z\py\.venv\Scripts\python.exe -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
+uv venv --python 3.14 .venv
+$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
+uv pip install --python $python .
+& $python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
-Install into the interpreter that launches the server, or the cells will miss
-its packages. With no shared venv, `uv venv` + `uv pip install .` also works.
+Install into the interpreter that launches the server. Installing into a
+shared venv or changing a live host's wiring is a separate rollout step.
 
 Expected version: `0.1.4`.
 
-If the agent runs on this same machine and `target/` is present, it can install
-the wheel instead:
+If the wheel is available, install it into the same isolated venv instead.
+Use the actual wheel path:
 
 ```powershell
-uv pip install --python C:\Z\py\.venv\Scripts\python.exe .\target\0.1.4\python_repl_mcp-0.1.4-py3-none-any.whl
+uv pip install --python $python .\target\0.1.4\python_repl_mcp-0.1.4-py3-none-any.whl
 ```
 
-Requirements: Windows 10/11, CPython 3.14+, `uv`, `mcp==2.3.0`,
+Requirements: Windows 10/11, CPython 3.14.x, `uv`, `mcp==2.3.0`,
 `pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its
 site-packages are available to executed cells. User-site imports are available
 only when enabled.
@@ -58,7 +61,7 @@ Add a local stdio server and start a new chat:
       "python-repl": {
         "type": "local",
         "protocol": "2026-07-28",
-        "command": ["python", "-m", "python_repl_mcp.server"],
+        "command": ["D:/work/my-project/.venv/Scripts/python.exe", "-P", "-m", "python_repl_mcp.server"],
         "environment": {
           "PYTHON_REPL_MCP_WORKDIR": "D:/work/my-project"
         }
@@ -69,13 +72,15 @@ Add a local stdio server and start a new chat:
 ```
 
 `PYTHON_REPL_MCP_WORKDIR` selects the working directory for executed cells.
+Use the absolute path of the interpreter into which you installed the wheel.
 Do not add a `session` tool argument. The session key is resolved as:
 OpenCode `_meta["ai.opencode/sessionID"]` when present, then
 `PYTHON_REPL_MCP_SESSION`, then the per-process `"default"`.
 
 ### Command Code
 
-Example `mcpServers` entry (adapt to the installed Command Code schema):
+Candidate `mcpServers` entry (verify against the installed Command Code
+version before use; full host acceptance is pending):
 
 ```json
 {
@@ -83,8 +88,8 @@ Example `mcpServers` entry (adapt to the installed Command Code schema):
     "python-repl": {
       "transport": "stdio",
       "enabled": true,
-      "command": "python",
-      "args": ["-m", "python_repl_mcp.server"],
+      "command": "D:/work/my-project/.venv/Scripts/python.exe",
+      "args": ["-P", "-m", "python_repl_mcp.server"],
       "env": {
         "PYTHON_REPL_MCP_WORKDIR": "D:/work/my-project",
         "PYTHON_REPL_MCP_SESSION": "command-code-chat"
@@ -96,7 +101,7 @@ Example `mcpServers` entry (adapt to the installed Command Code schema):
 
 ### DSH
 
-Example `dsh-mcp-client` row:
+Candidate `dsh-mcp-client` row (full host acceptance is pending):
 
 ```yaml
 - insert:
@@ -105,17 +110,18 @@ Example `dsh-mcp-client` row:
       config:
         serverName: python-repl
         transport: stdio
-        command: python
-        args: ["-m", "python_repl_mcp.server"]
+        command: 'D:/work/my-project/.venv/Scripts/python.exe'
+        args: ["-P", "-m", "python_repl_mcp.server"]
         env:
           PYTHON_REPL_MCP_WORKDIR: 'D:/work/my-project'
           PYTHON_REPL_MCP_SESSION: 'dsh-chat'
         cwd: 'D:/work/my-project'
 ```
 
-Set a unique `PYTHON_REPL_MCP_SESSION` per chat, or run one server process per
-chat. If a host shares one server and provides neither metadata nor a unique
-environment value, those chats share the `"default"` interpreter.
+For a host without per-call metadata, launch one MCP process per chat and
+keep it running between that chat's turns. Every chat using a shared process
+without metadata gets the same interpreter, regardless of whether the
+process-wide environment key is set.
 
 ## Tools
 
@@ -135,7 +141,8 @@ repl_reset()
 repl_execute("'clean'")         -> result 'clean'
 ```
 
-`fresh_kernel` is true on the call that starts a new interpreter.
+`fresh_kernel` marks the first cell executed in an interpreter, including one
+already started by `repl_reset()`.
 
 ## Usage rules
 
@@ -145,10 +152,10 @@ repl_execute("'clean'")         -> result 'clean'
 3. State persists. Do not re-import or reconnect unless needed.
 4. A timeout kills the worker and loses in-memory state. Do not retry
    side-effecting cells automatically.
-5. `input()` and `getpass()` are not interactive. They return an
-   `InputRequired` execution report with the prompt. Ask the user in chat, then
-   pass values as arguments/literals or through `repl_run_file` args. Do not ask
-   the user to paste secrets into chat.
+5. `input()` and `getpass()` are not interactive. Both return `InputRequired`
+   with the prompt. Ask in chat only for non-secret input. For a secret,
+   use an approved local mechanism; keep it out of chat, cells and tool
+   arguments. The 0.1.4 `getpass()` response can still show generic input advice.
 6. `repl_reset` gives a clean namespace; `repl_stop` releases the slot.
 7. `is_error=true` means the tool failed; `is_error=false, ok=false` is a normal
    Python execution report (exception/timeout/stopped).
@@ -191,9 +198,9 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
   `repl_run_file`; 16,384 chars per captured stream; 16 chats per server.
 - No persistence across MCP server restarts.
 - Timeout/reset/stop discard in-memory state.
-- Command Code and DSH work through `PYTHON_REPL_MCP_SESSION` or the
-  per-process `"default"`; a shared server without unique env values shares one
-  interpreter across chats.
+- Command Code and DSH have documented candidate setups; native multi-chat
+  acceptance still needs to be run. A shared server without per-call metadata
+  shares interpreter state.
 - Stop/reset preserves readable partial output even when cleanup accounting fails
   (`capture_9` fixed).
 - No callbacks/events, broker, or agent-to-agent messaging in this release.
@@ -204,11 +211,12 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
 
 ## Troubleshooting
 
-- `MissingSession`: present metadata is malformed (wrong type or empty), or
-  `PYTHON_REPL_MCP_SESSION` is invalid. Omit the metadata or set a valid env
-  value; absent metadata is not an error.
-- `python-repl-mcp` not found: use `python -m python_repl_mcp.server` as the
-  configured command.
+- `MissingSession`: the call's session metadata is present but invalid.
+  An absent key uses the fallback. An invalid `PYTHON_REPL_MCP_SESSION` value
+  instead prevents server startup; unset it or use a nonempty string of
+  at most 512 characters.
+- `python-repl-mcp` not found: launch the interpreter used to install the
+  package with `-P -m python_repl_mcp.server`.
 - Empty/odd result after `repl_execute`: call `repl_execute` again with a simple
   expression, or `repl_reset()` for a clean interpreter.
 - Server diagnostics go to stderr; stdout is reserved for MCP JSON-RPC.
@@ -220,11 +228,12 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
 - Installed shared-Python smoke: `41+1 -> 42`, then `x+2 -> 43`
 - OpenCode 2.4.2 host smoke: `python-repl` connected and `repl_execute`
   returned `42`, then `43` in the same kernel; no shell/Jupyter used
-- OpenCode local MCP entries must set `"protocol": "2026-07-28"` (SDK 2.3.0
-  advertises that protocol; without it OpenCode rejects the initialize handshake)
+- The verified OpenCode configuration sets `"protocol": "2026-07-28"`.
 - Release tag: `v0.1.4`
 - Verified on CPython 3.14.10 in a venv with `PYTHONNOUSERSITE=1`
-- 0.1.4 fixes: the worker tree is inside its Job Object (base-interpreter
-  bootstrap), `stop` during a file read cannot start a worker, captured output is
-  UTF-8 on Windows, `getpass(..., echo_char=...)` reports `InputRequired`, and an
-  idle worker death releases its slot, spool and descendants.
+- 0.1.4 fixes: base-interpreter bootstrap for Job Object containment, UTF-8
+  worker output, `getpass(..., echo_char=...)` support, and background cleanup
+  on ordinary idle exit. The file-read guard handles stop of an existing
+  slot; reset and stop before the first worker still have a race.
+- The [completion plan](docs/completion-plan.md) records the remaining host
+  acceptance and regression checks.

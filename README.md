@@ -1,11 +1,13 @@
 # python-repl-mcp
 
 A Windows MCP stdio server that keeps **one persistent CPython interpreter per
-OpenCode chat**. State, imports and helpers survive between tool calls; a chat
-that never executes starts nothing.
+OpenCode chat**. State, imports and helpers survive between tool calls.
+Connecting to the server does not start a worker.
 
 For another agent, start with [HANDOFF.md](HANDOFF.md): install, OpenCode
-configuration, tool rules and known limits.
+configuration, tool rules and known limits. The
+[local completion plan](docs/completion-plan.md) tracks the remaining fixes
+and acceptance on OpenCode, DSH and Command Code.
 
 ## Tools
 
@@ -18,12 +20,13 @@ configuration, tool rules and known limits.
 
 Session resolution: OpenCode's `_meta["ai.opencode/sessionID"]` when present;
 otherwise `PYTHON_REPL_MCP_SESSION`; otherwise the per-process `"default"` key.
-There is no session tool argument. For Command Code or DSH, set a unique
-`PYTHON_REPL_MCP_SESSION` per chat or run one server process per chat.
+There is no session tool argument. On a host without per-call metadata,
+run one server process per chat to isolate state. An environment variable is
+fixed for the lifetime of a process and cannot distinguish chats sharing it.
 
 ## Requirements
 
-- Windows 10/11, CPython 3.14+, `uv`, the `mcp` package.
+- Windows 10/11, CPython 3.14.x (verified on 3.14.10), and `uv`.
 - Use the interpreter or venv that launches the server; its site-packages are available to executed cells. User-site imports are available only when enabled.
 - Optional `PYTHON_REPL_MCP_SESSION` for hosts that do not send OpenCode
   metadata.
@@ -33,13 +36,14 @@ There is no session tool argument. For Command Code or DSH, set a unique
 `uv` is the standard installer.
 
 ```powershell
-uv venv
-uv pip install .
-uv run python-repl-mcp
+uv venv --python 3.14 .venv
+uv pip install --python .\.venv\Scripts\python.exe .
+.\.venv\Scripts\python.exe -P -m python_repl_mcp.server
 ```
 
-Configure OpenCode's MCP server entry to launch that command. The server speaks
-MCP over stdin/stdout only. Verified against OpenCode v2.4.2's
+Configure OpenCode to launch the interpreter used to install the package. Replace
+the example path with its absolute path. The server speaks MCP over stdin/stdout
+only. Verified against OpenCode v2.4.2's
 `mcp.servers.<name>` shape:
 
 ```json
@@ -49,7 +53,7 @@ MCP over stdin/stdout only. Verified against OpenCode v2.4.2's
       "python-repl": {
         "type": "local",
         "protocol": "2026-07-28",
-        "command": ["python-repl-mcp"],
+        "command": ["D:/work/my-project/.venv/Scripts/python.exe", "-P", "-m", "python_repl_mcp.server"],
         "environment": {
           "PYTHON_REPL_MCP_WORKDIR": "D:/work/my-project"
         }
@@ -59,10 +63,9 @@ MCP over stdin/stdout only. Verified against OpenCode v2.4.2's
 }
 ```
 
-Do not add a chat/session argument. OpenCode supplies
-`_meta["ai.opencode/sessionID"]` on every call; other hosts can set
-`PYTHON_REPL_MCP_SESSION` in the server environment, or run one server process
-per chat and use the `"default"` key.
+For calls made on behalf of a chat, OpenCode supplies
+`_meta["ai.opencode/sessionID"]`. A host that starts a separate server for each
+chat can use the `"default"` key without setting `PYTHON_REPL_MCP_SESSION`.
 
 `PYTHON_REPL_MCP_WORKDIR` selects the working directory for executed cells
 (defaults to the server's current directory). The server's `PYTHONPATH` is
@@ -72,18 +75,21 @@ environment allows it.
 
 ## Behaviour and limits
 
-- `input()` and `getpass()` raise a structured `InputRequired` report; there is no TTY. Ask the user in chat and pass values as arguments/literals.
+- `input()` and `getpass()` return a structured `InputRequired` report. Ask in
+  chat only for non-secret input. Use an approved local mechanism for secrets;
+  do not put them in chat, Python cells or tool arguments.
 - `repl_run_file` resolves relative paths against the configured workdir and
-  restores the previous `__file__`/`sys.argv` after the script. Files/arguments
-  that cannot fit the private 2 MiB frame budget are rejected before a worker starts. Files written by
-  a script (for example a matplotlib PNG) remain on disk and can be opened by the
-  host's browser.
+  restores the previous `__file__`/`sys.argv` after the script. File and argument
+  size are checked before a worker starts, with a private frame cap of 2 MiB
+  including overhead. Files written by a script (for example a matplotlib PNG)
+  remain on disk and can be opened by the host's browser.
 - `stdout`/`stderr` are captured per cell, bounded to 16,384 characters each;
   `truncated` reports a cut snapshot. Worker stdio is UTF-8, so Unicode text and
   Python child output are captured intact. Disk use by a surviving child process is
   not capped.
-- If a worker dies while idle, its slot, spool and remaining descendants are
-  released; the next call starts a clean interpreter.
+- After ordinary idle exit, the server cleans up the worker tree and frees its
+  slot. The [completion plan](docs/completion-plan.md) documents an idle
+  protocol-error case that can retain the slot in v0.1.4.
 - An uncaught Python exception is a normal execution report; it does not kill
   the interpreter. `os._exit()` kills the worker; the next call starts clean.
 - A timeout terminates the whole worker process tree (Windows Job Object) and
