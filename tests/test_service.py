@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import shutil
 import sys
 import threading
 from collections.abc import Coroutine
@@ -1017,16 +1018,21 @@ async def test_timeout_with_incomplete_capture_keeps_slot_and_reports(workdir: P
     )
     try:
         await service.execute("a", "1", 10)
+        kernel = service._slots["a"].kernel
         result = await service.execute("a", "import time\ntime.sleep(60)", 0.3)
         assert result.ok is False
         assert result.error_code == "Timeout"
         assert result.capture_complete is False
+        assert kernel._last_capture is not None and kernel._last_capture.complete is False
         assert service.session_count == 1
         assert service._slots["a"].state is SlotState.CLOSING
 
         gate.set()
         await service.stop("a")
         assert service.session_count == 0
+        assert kernel._last_capture.complete is False
+        retried = await kernel._close_and_capture()
+        assert retried.complete is False
     finally:
         gate.set()
         await service.close()
@@ -1573,3 +1579,178 @@ async def test_cancelled_replacement_waiter_keeps_the_already_starting_replaceme
             # Keep ownership of the test worker even if a faulty service loses its slot.
             if replacement is not None and not replacement.is_closed:
                 await asyncio.wait_for(asyncio.shield(replacement.close()), 20)
+
+
+def unreadable_stdout_patch() -> str:
+    """Worker-side builtins patch: fail the first snapshot read of the stdout capture."""
+    return (
+        "import builtins\n"
+        "real_open = builtins.open\n"
+        "state = {'armed': True}\n"
+        "def guarded(path, *args, **kwargs):\n"
+        "    if state['armed'] and str(path).endswith('-stdout.txt'):\n"
+        "        state['armed'] = False\n"
+        "        raise PermissionError('injected capture read failure')\n"
+        "    return real_open(path, *args, **kwargs)\n"
+        "builtins.open = guarded\n"
+    )
+
+
+async def test_readable_empty_and_truncated_capture_status(workdir: Path) -> None:
+    truncated_code = (
+        "import sys\nsys.stderr.write('ERR-LONG' + 'X' * 70000)\nsys.stderr.flush()\n"
+        + unreadable_stdout_patch()
+        + "42"
+    )
+    service = await start_service(workdir)
+    try:
+        empty = await service.execute("a", "0", 10)
+        assert empty.ok and empty.result == "0"
+        assert empty.stdout == "" and empty.stderr == ""
+        assert empty.truncated is False
+        assert empty.capture_complete is True
+
+        truncated = await service.execute("a", truncated_code, 10)
+        assert truncated.ok and truncated.result == "42"
+        assert truncated.stdout == ""
+        assert truncated.stderr.startswith("ERR-LONG")
+        assert truncated.truncated is True
+        assert truncated.capture_complete is False
+    finally:
+        await service.close()
+
+
+async def test_interrupted_capture_keeps_readable_stream_and_reports_unreadable_peer(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = workdir / "interrupted.ready"
+    code = (
+        "import sys, time\n"
+        "print('OUT-MARK', flush=True)\n"
+        "print('ERR-MARK', file=sys.stderr, flush=True)\n"
+        f"open({str(ready)!r}, 'w').write('1')\n"
+        "time.sleep(60)\n"
+    )
+    service = await start_service(workdir)
+    holding = None
+    try:
+        await service.execute("a", "1", 10)
+        kernel = service._slots["a"].kernel
+        holding = asyncio.create_task(service.execute("a", code, 30))
+        await wait_until(ready.exists, message="interrupted cell markers")
+        cell_paths = kernel._cell_paths
+        assert cell_paths is not None
+        stdout_path = cell_paths[0]
+        original_open = Path.open
+
+        def refuse(self: Path, *args: object, **kwargs: object) -> object:
+            if self == stdout_path:
+                raise PermissionError("injected spool read failure")
+            return original_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", refuse)
+        await service.stop("a")
+        result = await asyncio.wait_for(holding, 20)
+        assert result.error_code == "Stopped"
+        assert result.stdout == ""
+        assert "ERR-MARK" in result.stderr
+        assert result.capture_complete is False
+        assert kernel._last_capture is not None and kernel._last_capture.complete is False
+        assert service.session_count == 0
+    finally:
+        if holding is not None and not holding.done():
+            holding.cancel()
+            with contextlib.suppress(BaseException):
+                await holding
+        await service.close()
+
+
+async def test_open_capture_error_reply_reports_incomplete_capture(workdir: Path) -> None:
+    service = await start_service(workdir)
+    try:
+        await service.execute("a", "1", 10)
+        kernel = service._slots["a"].kernel
+        assert kernel._tempdir is not None
+        blocked = kernel._tempdir / f"cell-{kernel._cell + 1}-stdout.txt"
+        blocked.mkdir()
+
+        outcome = await service.execute("a", "1 + 1", 10)
+        assert outcome.ok is False
+        assert outcome.error_code == "ExecutionError"
+        assert outcome.error_type == "CaptureError"
+        assert outcome.stdout == "" and outcome.stderr == ""
+        assert outcome.capture_complete is False
+
+        recovered = await service.execute("a", "2 + 2", 10)
+        assert recovered.ok and recovered.result == "4"
+        assert recovered.capture_complete is True
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("fails", [True, False], ids=["confirmation-failure", "apparent-confirmation"])
+async def test_forced_release_during_capture_never_confirms_the_snapshot(workdir: Path, fails: bool) -> None:
+    entered, gate = asyncio.Event(), asyncio.Event()
+    ready = workdir / "sweep.ready"
+
+    async def before_confirm_exit(_kernel: object) -> None:
+        entered.set()
+        await gate.wait()
+        if fails:
+            raise CleanupIncomplete("forced confirmation failure")
+
+    service = await start_service(workdir, hooks=Hooks(before_confirm_exit=before_confirm_exit))
+    holding = None
+    kernel: Kernel | None = None
+    spool: Path | None = None
+    try:
+        await service.execute("a", "1", 10)
+        kernel = service._slots["a"].kernel
+        spool = kernel._tempdir
+        assert spool is not None
+        code = (
+            "import sys, time\n"
+            "print('OUT-MARK', flush=True)\n"
+            "print('ERR-MARK', file=sys.stderr, flush=True)\n"
+            f"open({str(ready)!r}, 'w').write('1')\n"
+            "time.sleep(60)\n"
+        )
+        holding = asyncio.create_task(service.execute("a", code, 30))
+        await wait_until(ready.exists, message="held cell markers")
+        cell_paths = kernel._cell_paths
+        assert cell_paths is not None
+        with contextlib.ExitStack() as stack:
+            for path in cell_paths:
+                stack.enter_context(path.open("rb"))
+
+            kernel.request_close()
+            await asyncio.wait_for(entered.wait(), 20)
+            close_task = kernel._close_task
+            assert close_task is not None
+            await service.close()
+            assert kernel.is_closed
+            gate.set()
+
+            result = await asyncio.wait_for(holding, 20)
+            if fails:
+                with pytest.raises(CleanupIncomplete, match=r"^forced confirmation failure$"):
+                    close_task.result()
+            else:
+                close_task.result()
+            assert result.error_code == "Stopped"
+            assert "OUT-MARK" in result.stdout
+            assert "ERR-MARK" in result.stderr
+            assert result.capture_complete is False
+            assert kernel._last_capture is not None and kernel._last_capture.complete is False
+    finally:
+        gate.set()
+        if holding is not None and not holding.done():
+            holding.cancel()
+            with contextlib.suppress(BaseException):
+                await holding
+        await service.close()
+        if kernel is not None and (close_task := kernel._close_task) is not None:
+            with contextlib.suppress(CleanupIncomplete):
+                await asyncio.wait_for(asyncio.shield(close_task), 20)
+        if spool is not None:
+            shutil.rmtree(spool, ignore_errors=True)

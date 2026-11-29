@@ -422,6 +422,7 @@ class Kernel:
                     stderr=outcome.stderr,
                     result=outcome.result,
                     truncated=outcome.truncated,
+                    capture_complete=outcome.capture_complete,
                     fresh_kernel=fresh,
                 )
             error = outcome.error
@@ -430,6 +431,7 @@ class Kernel:
                 stdout=outcome.stdout,
                 stderr=outcome.stderr,
                 truncated=outcome.truncated,
+                capture_complete=outcome.capture_complete,
                 fresh_kernel=fresh,
                 error_code="InputRequired" if error is not None and error.type == "InputRequired" else "ExecutionError",
                 error_message=error.message if error is not None else "execution failed",
@@ -454,28 +456,25 @@ class Kernel:
         )
 
     async def _close_and_capture(self) -> Capture:
-        complete = True
-        try:
+        with contextlib.suppress(CleanupIncomplete):
             await asyncio.shield(self.close())
-        except CleanupIncomplete:
-            complete = False
         capture = self._last_capture
         if capture is None and self._cell_paths is not None:
-            capture = self._read_capture(*self._cell_paths)
+            capture = self._read_capture(*self._cell_paths, confirmed=False)
         if capture is None:
-            capture = Capture(stdout="", stderr="", truncated=False)
+            capture = Capture(stdout="", stderr="", truncated=False, complete=False)
         self.dispose()
-        return Capture(
-            stdout=capture.stdout,
-            stderr=capture.stderr,
-            truncated=capture.truncated,
-            complete=complete,
-        )
+        return capture
 
-    def _read_capture(self, out_path: Path, err_path: Path) -> Capture:
-        stdout, stdout_cut = _read_stream(out_path)
-        stderr, stderr_cut = _read_stream(err_path)
-        return Capture(stdout=stdout, stderr=stderr, truncated=stdout_cut or stderr_cut)
+    def _read_capture(self, out_path: Path, err_path: Path, *, confirmed: bool) -> Capture:
+        stdout, stdout_cut, stdout_ok = _read_stream(out_path)
+        stderr, stderr_cut, stderr_ok = _read_stream(err_path)
+        return Capture(
+            stdout=stdout,
+            stderr=stderr,
+            truncated=stdout_cut or stderr_cut,
+            complete=confirmed and stdout_ok and stderr_ok,
+        )
 
     # -- shutdown ----------------------------------------------------------
 
@@ -508,13 +507,18 @@ class Kernel:
             # A completed rollback is rechecked against the native tree below.
             except Exception:  # nosec B110
                 pass
+        exit_confirmed = False
         try:
             await self._confirm_exit()
+            # A lifespan sweep may have released this kernel while confirmation
+            # was suspended; only a synchronous not-closed check proves drain.
+            exit_confirmed = not self._closed
             self._release()
         finally:
-            # Preserve readable spools even when cleanup accounting fails.
+            # The snapshot is tagged where it is taken: readable streams and
+            # confirmed cleanup are both required for a complete capture.
             if self._cell_paths is not None and self._last_capture is None:
-                self._last_capture = self._read_capture(*self._cell_paths)
+                self._last_capture = self._read_capture(*self._cell_paths, confirmed=exit_confirmed)
             self.dispose()
         # Let the transport deliver connection_lost before the loop may end.
         await asyncio.sleep(0)
@@ -611,16 +615,17 @@ def _remove_quietly(path: Path) -> None:
         path.unlink()
 
 
-def _read_stream(path: Path) -> tuple[str, bool]:
+def _read_stream(path: Path) -> tuple[str, bool, bool]:
+    """Bounded text, truncation, and whether the capture file was readable."""
     try:
         with path.open("rb") as handle:
             data = handle.read(CAPTURE_BYTES + 1)
     except OSError:
-        return "", False
+        return "", False, False
     truncated = len(data) > CAPTURE_BYTES
     if truncated:
         data = data[:CAPTURE_BYTES]
     text = data.decode("utf-8", "replace")
     if len(text) > MAX_CAPTURE_CHARS:
-        return text[:MAX_CAPTURE_CHARS], True
-    return text, truncated
+        return text[:MAX_CAPTURE_CHARS], True, True
+    return text, truncated, True

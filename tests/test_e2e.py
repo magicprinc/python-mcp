@@ -239,6 +239,35 @@ async def test_e04_timeout_terminates_tree_and_reports_partial_output(workdir: P
         assert structured(fresh)["ok"] is True and structured(fresh)["fresh_kernel"] is True
 
 
+@pytest.mark.parametrize("tail", ["42", "raise ValueError('expected Python error')"], ids=["success", "error"])
+async def test_unreadable_stdout_is_incomplete_in_mcp_result(workdir: Path, chat_id: str, tail: str) -> None:
+    code = """
+import builtins, io, os, sys
+print("written stdout", flush=True)
+assert os.fstat(1).st_size > 0
+print("surviving stderr", flush=True, file=sys.stderr)
+original_open = builtins.open
+def deny_capture_read(file, mode="r", *args, **kwargs):
+    if mode == "rb" and str(file).endswith("-stdout.txt"):
+        raise PermissionError("probe: capture read refused")
+    return original_open(file, mode, *args, **kwargs)
+builtins.open = io.open = deny_capture_read
+"""
+    async with connect(workdir) as session:
+        result = await execute(session, chat_id, code + tail)
+        if tail == "42":
+            outcome = structured(result)
+            assert decode(result) == 42
+        else:
+            outcome = failed(result, "ExecutionError")
+            error = outcome["error"]
+            assert isinstance(error, dict)
+            assert (error["type"], error["message"]) == ("ValueError", "expected Python error")
+        assert outcome["stdout"] == "" and str(outcome["stderr"]).strip() == "surviving stderr"
+        assert outcome["truncated"] is False
+        assert outcome["capture_complete"] is False, "MCP reply misreported unreadable stdout as complete"
+
+
 async def test_e05_worker_death_is_isolated_and_recovered(workdir: Path, chat_id: str) -> None:
     async with connect(workdir) as session:
         chat_a, chat_b = chat_id, f"{chat_id}-b"
