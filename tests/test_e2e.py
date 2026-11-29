@@ -418,13 +418,14 @@ async def test_e06_streams_capture_limits_and_late_writers(workdir: Path, chat_i
             "InputRequired",
         )
         assert prompted["error"]["type"] == "InputRequired"  # type: ignore[index]
-        assert "Name:" in str(prompted["error"]["message"])  # type: ignore[index]
+        prompted_message = str(prompted["error"]["message"])  # type: ignore[index]
+        assert "Name:" in prompted_message
+        assert "Ask the user in chat" in prompted_message
         assert decode(await execute(session, chat, "kept")) == 1
         secure = failed(
             await execute(session, chat, "import getpass" + chr(10) + 'getpass.getpass("Token: ")'),
             "InputRequired",
         )
-        assert "Token:" in str(secure["error"]["message"])  # type: ignore[index]
         echo = failed(
             await execute(
                 session,
@@ -433,7 +434,16 @@ async def test_e06_streams_capture_limits_and_late_writers(workdir: Path, chat_i
             ),
             "InputRequired",
         )
-        assert "Pin:" in str(echo["error"]["message"])  # type: ignore[index]
+        for message, prompt in (
+            (str(secure["error"]["message"]), "Token:"),  # type: ignore[index]
+            (str(echo["error"]["message"]), "Pin:"),  # type: ignore[index]
+        ):
+            assert prompt in message
+            assert "approved local mechanism" in message
+            assert "environment variable" in message.lower()
+            assert "Ask the user in chat" not in message
+            assert "as an argument or literal" not in message
+        assert "only for non-secret input" in prompted_message
         assert structured(await execute(session, chat, "6 * 7"))["result"] == "42"
 
 

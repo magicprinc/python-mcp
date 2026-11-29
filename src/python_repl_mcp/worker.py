@@ -259,12 +259,17 @@ def _run_cell(
         exec(compiled, namespace)  # nosec B102
     except _InputRequired as exc:
         prompt = _cap(exc.prompt, 500)
-        message = _cap(
-            f"{exc.kind}() requested {prompt!r}; this server has no TTY. "
-            "Ask the user in chat and re-run with the value as an argument or "
-            "literal. For secure input use a file/env or a visible terminal.",
-            MAX_MESSAGE_CHARS,
-        )
+        if exc.kind == "getpass":
+            guidance = (
+                "Use an approved local mechanism (an environment variable or a local "
+                "file) and keep the secret out of chat, Python cells and tool arguments."
+            )
+        else:
+            guidance = (
+                "Ask the user in chat only for non-secret input and re-run with the value "
+                "as an argument or literal. For secrets use an approved local mechanism."
+            )
+        message = _cap(f"{exc.kind}() requested {prompt!r}; this server has no TTY. {guidance}", MAX_MESSAGE_CHARS)
         return None, WorkerError(type="InputRequired", message=message)
     except BaseException as exc:
         # Drop this helper's own frame so the report starts at the cell/file.
