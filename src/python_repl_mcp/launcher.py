@@ -15,9 +15,9 @@ import sys
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
+    if len(argv) != 3:
         return 2
-    package_root = argv[1]
+    package_root, worker_python = argv[1], argv[2]
     gate = os.read(0, 1)
     if gate != b"\x01":
         return 2
@@ -25,8 +25,11 @@ def main(argv: list[str]) -> int:
     environment = dict(os.environ)
     existing = environment.get("PYTHONPATH")
     environment["PYTHONPATH"] = package_root if not existing else os.pathsep.join([package_root, existing])
+    # The server decodes captured output as UTF-8; keep the worker and its
+    # Python children on the same encoding instead of the console code page.
+    environment["PYTHONIOENCODING"] = "utf-8"
     process = subprocess.Popen(  # nosec B603
-        [sys.executable, "-P", "-u", "-m", "python_repl_mcp.worker"],
+        [worker_python, "-P", "-u", "-m", "python_repl_mcp.worker"],
         stdin=0,
         stdout=1,
         stderr=subprocess.DEVNULL,

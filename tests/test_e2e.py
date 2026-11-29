@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import os
+import sys
 from pathlib import Path
 
 import psutil
@@ -126,10 +127,10 @@ async def test_e03_reset_and_stop_interrupt_and_replace(workdir: Path, chat_id: 
     async with connect(workdir) as session:
         server = server_process()
         chat_a, chat_b = chat_id, f"{chat_id}-b"
-        baseline = {(process.pid, process.create_time()) for process in launcher_processes(server.pid)}
+        assert launcher_processes(server.pid) == [], "connecting must not start a worker"
 
         def current_launchers() -> set[tuple[int, float]]:
-            return {(process.pid, process.create_time()) for process in launcher_processes(server.pid)} - baseline
+            return {(process.pid, process.create_time()) for process in launcher_processes(server.pid)}
 
         assert structured(await execute(session, chat_a, "import os, time\nmarker = 'keep'"))["ok"] is True
         old_pid = int(decode(await execute(session, chat_a, "os.getpid()")))
@@ -326,6 +327,20 @@ async def test_e06_streams_capture_limits_and_late_writers(workdir: Path, chat_i
         assert huge["truncated"] is True
         assert len(str(huge["stdout"])) == 16384
 
+        unicode_text = structured(
+            await execute(
+                session,
+                chat,
+                "import subprocess, sys\n"
+                "print(chr(0x416), flush=True)\n"
+                "print(chr(0x416), file=sys.stderr, flush=True)\n"
+                'subprocess.run([sys.executable, "-c", "print(chr(0x416))"], check=True)',
+            )
+        )
+        assert unicode_text["ok"] is True, unicode_text.get("error")
+        assert str(unicode_text["stdout"]).count("\u0416") == 2, unicode_text["stdout"]
+        assert "\u0416" in str(unicode_text["stderr"])
+
         # A late child write must not bleed into the next cell or its snapshot.
         release = workdir / "late.release"
         ack = workdir / "late.ack"
@@ -381,6 +396,15 @@ async def test_e06_streams_capture_limits_and_late_writers(workdir: Path, chat_i
             "InputRequired",
         )
         assert "Token:" in str(secure["error"]["message"])  # type: ignore[index]
+        echo = failed(
+            await execute(
+                session,
+                chat,
+                "import getpass" + chr(10) + 'getpass.getpass("Pin: ", echo_char="*")',
+            ),
+            "InputRequired",
+        )
+        assert "Pin:" in str(echo["error"]["message"])  # type: ignore[index]
         assert structured(await execute(session, chat, "6 * 7"))["result"] == "42"
 
 
@@ -388,7 +412,7 @@ async def test_e07_bounds_workdir_imports_and_schema(workdir: Path, chat_id: str
     fixtures = workdir / "fixtures"
     fixtures.mkdir()
     (fixtures / "quiet_fixture.py").write_text("MARKER = 'fixture-marker'" + chr(10), encoding="utf-8")
-    async with connect(workdir, extra_paths=[fixtures]) as session:
+    async with connect(workdir, extra_paths=[fixtures], extra_env={"PYTHONNOUSERSITE": "1"}) as session:
         tool = next(tool for tool in (await session.list_tools()).tools if tool.name == "repl_execute")
         schema = tool.output_schema or {}
         assert "ok" in (schema.get("properties") or {})
@@ -424,22 +448,19 @@ async def test_e07_bounds_workdir_imports_and_schema(workdir: Path, chat_id: str
         ok = structured(await execute(session, chat_id, "1 + 1"))
         assert ok["ok"] is True and ok["result"] == "2"
 
-        # External import path and an enabled user site, without writing the real user site.
+        # External import path, without writing the real user site.
         imported = await execute(session, chat_id, "import quiet_fixture" + chr(10) + "quiet_fixture.MARKER")
         assert structured(imported)["ok"] is True
         assert decode(imported) == "fixture-marker"
+        # The server interpreter, its site-packages and PYTHONNOUSERSITE reach the worker.
         site_state = await execute(
             session,
             chat_id,
-            "import site, sys"
+            "import os, site, sys"
             + chr(10)
-            + "(site.ENABLE_USER_SITE, site.getusersitepackages() in sys.path,"
-            + " sys.prefix != sys.base_prefix, any('site-packages' in p for p in sys.path))",
+            + "(os.environ.get('PYTHONNOUSERSITE'), site.ENABLE_USER_SITE, sys.executable)",
         )
-        user_enabled, user_path, in_venv, has_site = decode(site_state)
-        assert (user_enabled and user_path) or (in_venv and has_site), (
-            "the worker must expose an available package environment"
-        )
+        assert decode(site_state) == ("1", False, sys.executable)
         external_import = await execute(
             session,
             chat_id,
@@ -562,7 +583,9 @@ async def test_i04_idle_death_with_inherited_protocol_writer(workdir: Path, tmp_
                 is True
             )
             await wait_dead(worker_pid)
-            assert process_alive(holder_pid), "the writer must still hold the protocol pipe"
+            # An EOF-only server would never notice: this writer holds the
+            # protocol pipe. The direct-exit signal must reap the whole tree.
+            await wait_dead(holder_pid, timeout_seconds=10)
 
             started = asyncio.get_running_loop().time()
             fresh = await execute(session, chat_a, "import os" + chr(10) + "os.getpid()")
@@ -570,7 +593,6 @@ async def test_i04_idle_death_with_inherited_protocol_writer(workdir: Path, tmp_
             assert structured(fresh)["fresh_kernel"] is True
             assert elapsed < 5.0, "direct exit must be detected despite an inherited writer"
             assert int(decode(fresh)) != worker_pid
-            await wait_dead(holder_pid)
             assert decode(await execute(session, chat_b, "kept")) == "b"
     finally:
         if holder_pid is not None and process_alive(holder_pid):

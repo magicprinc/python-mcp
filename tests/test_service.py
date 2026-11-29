@@ -5,9 +5,12 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import sys
+import threading
 from dataclasses import replace
 from pathlib import Path
 
+import psutil
 import pytest
 
 from conftest import process_alive, wait_dead, wait_until
@@ -21,6 +24,7 @@ from python_repl_mcp.errors import (
     StaleWorker,
     StartupFailed,
 )
+from python_repl_mcp.kernel import Kernel
 from python_repl_mcp.service import ReplService, SlotState
 
 pytestmark = pytest.mark.anyio
@@ -39,6 +43,113 @@ def hold_cell(ready: Path, release: Path, first: str, second: str) -> str:
 
 async def start_service(workdir: Path, **kwargs: object) -> ReplService:
     return ReplService(Config(workdir=workdir, **kwargs))  # type: ignore[arg-type]
+
+
+def process_in_job(pid: int, job: Job) -> bool:
+    """What the OS reports, not what the server believes about its tree."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    kernel32.IsProcessInJob.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(0x0400, False, pid)
+    assert handle, f"OpenProcess failed: {ctypes.get_last_error()}"
+    try:
+        member = wintypes.BOOL()
+        assert kernel32.IsProcessInJob(handle, job._handle, ctypes.byref(member)), ctypes.get_last_error()
+        return bool(member.value)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+async def test_the_executing_worker_is_a_job_member(workdir: Path) -> None:
+    async def after_spawn(kernel: Kernel) -> None:
+        """Give a venv redirector time to fork, so the race is actually exercised."""
+        launcher = psutil.Process(kernel.pid)
+        if Path(launcher.exe()) != Path(sys._base_executable):
+            await wait_until(lambda: bool(launcher.children()), timeout_seconds=5, message="the redirector to fork")
+
+    service = await start_service(workdir, hooks=Hooks(after_spawn=after_spawn))
+    try:
+        result = await service.execute("a", "import os" + chr(10) + "os.getpid()", 10)
+        assert result.ok and result.result is not None
+        job = service._slots["a"].kernel._job
+        assert job is not None
+        assert process_in_job(int(result.result), job), "stop cannot kill a worker outside its job"
+    finally:
+        await service.close()
+
+
+async def test_stop_during_file_read_cannot_start_a_worker(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = workdir / "script.py"
+    script.write_text("from pathlib import Path" + chr(10) + "Path('ran').touch()" + chr(10), encoding="utf-8")
+    ran = workdir / "ran"
+    reading, resume = threading.Event(), threading.Event()
+    service = await start_service(workdir)
+    original = service._read_script
+
+    def slow_read(path: Path) -> str:
+        reading.set()
+        assert resume.wait(10), "the test could not release the preflight read"
+        return original(path)
+
+    monkeypatch.setattr(service, "_read_script", slow_read)
+    pending = None
+    try:
+        assert (await service.execute("a", "1", 10)).ok
+        pending = asyncio.create_task(service.run_file("a", "script.py", [], 10))
+        assert await asyncio.to_thread(reading.wait, 10)
+        await service.stop("a")
+        resume.set()
+        with pytest.raises(StaleWorker):
+            await asyncio.wait_for(pending, 10)
+        assert not ran.exists(), "a stopped chat must not run a file it read before the stop"
+        assert service.session_count == 0
+    finally:
+        resume.set()
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with contextlib.suppress(BaseException):
+                await pending
+        await service.close()
+
+
+async def test_idle_death_releases_the_slot_and_its_spool(workdir: Path) -> None:
+    flag = workdir / "die"
+    code = (
+        "import os, threading, time"
+        + chr(10)
+        + "from pathlib import Path"
+        + chr(10)
+        + f"flag = Path({str(flag)!r})"
+        + chr(10)
+        + "def die():"
+        + chr(10)
+        + "    while not flag.exists():"
+        + chr(10)
+        + "        time.sleep(0.02)"
+        + chr(10)
+        + "    os._exit(0)"
+        + chr(10)
+        + "threading.Thread(target=die, daemon=True).start()"
+        + chr(10)
+        + "1"
+    )
+    service = await start_service(workdir, max_sessions=1)
+    try:
+        assert (await service.execute("a", code, 10)).ok
+        spool = service._slots["a"].kernel._tempdir
+        assert spool is not None
+        flag.touch()
+        await wait_until(lambda: service.session_count == 0, message="an idle death to release its slot")
+        assert not spool.exists(), "the abandoned spool must be removed"
+        assert (await service.execute("b", "42", 10)).result == "42"
+    finally:
+        await service.close()
 
 
 async def test_i01_reset_is_service_owned_and_waits_for_ready(workdir: Path) -> None:

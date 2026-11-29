@@ -14,6 +14,7 @@ import shutil
 import subprocess  # nosec B404
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, cast
@@ -94,9 +95,11 @@ class _KernelProtocol(asyncio.SubprocessProtocol):
 class Kernel:
     """Owns one worker process and its private pipes."""
 
-    def __init__(self, *, session_id: str, config: Config) -> None:
+    def __init__(self, *, session_id: str, config: Config, on_dead: Callable[[Kernel], None] | None = None) -> None:
         self.session_id = session_id
         self._config = config
+        self._on_dead = on_dead
+        self._dead_reported = False
         self._loop = asyncio.get_running_loop()
         self._transport: asyncio.SubprocessTransport | None = None
         self._popen: subprocess.Popen[bytes] | None = None
@@ -165,14 +168,19 @@ class Kernel:
     async def _spawn(self) -> None:
         self._tempdir = Path(tempfile.mkdtemp(prefix="python-repl-mcp-"))
         self._job = Job()
+        # A venv ``python.exe`` is a redirector that forks the real interpreter
+        # before the job assignment, so the tree would start outside the job.
+        # The bootstrap runs the base interpreter; the worker gets ``sys.executable``.
+        bootstrap = getattr(sys, "_base_executable", sys.executable)
         transport, _ = await self._loop.subprocess_exec(
             lambda: _KernelProtocol(self),
-            sys.executable,
+            bootstrap,
             "-I",
             "-S",
             "-u",
             str(_LAUNCHER),
             str(_PACKAGE_ROOT),
+            sys.executable,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -291,6 +299,7 @@ class Kernel:
         message = f"worker reply pipe failed: {exc}" if exc is not None else "worker reply pipe closed"
         self._settle_ready(Failure("died", message))
         self._fail_pending(Failure("died", message))
+        self._notify_dead()
         self.request_close()
 
     def handle_process_exited(self) -> None:
@@ -309,6 +318,15 @@ class Kernel:
                 self._fail_pending,
                 Failure("died", "worker process exited"),
             )
+        self._notify_dead()
+
+    def _notify_dead(self) -> None:
+        """Tell the owner once; an idle death must not keep its slot or spool."""
+        if self._dead_reported:
+            return
+        self._dead_reported = True
+        if self._on_dead is not None:
+            self._on_dead(self)
 
     def _settle_ready(self, failure: Failure) -> None:
         if self._ready_future is not None and not self._ready_future.done():

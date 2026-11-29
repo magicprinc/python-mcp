@@ -152,8 +152,11 @@ class ReplService:
     ) -> ExecuteOutcome:
         """Read one script before any worker is started, then run it in the chat namespace."""
         self._check_open()
+        admitted = self._slots.get(session_id)
         path = await asyncio.to_thread(self._resolve_script, file_path)
         source = await asyncio.to_thread(self._read_script, path)
+        if admitted is not None and self._slots.get(session_id) is not admitted:
+            raise StaleWorker("the worker was stopped or replaced while the file was read")
         if len(arguments) > MAX_ARGV - 1:
             raise FileError(f"more than {MAX_ARGV - 1} script arguments were supplied")
         for argument in arguments:
@@ -285,7 +288,15 @@ class ReplService:
     # -- internals ---------------------------------------------------------
 
     def _new_kernel(self, session_id: str) -> Kernel:
-        return Kernel(session_id=session_id, config=self._config)
+        return Kernel(session_id=session_id, config=self._config, on_dead=self._kernel_lost)
+
+    def _kernel_lost(self, kernel: Kernel) -> None:
+        """An idle worker died: release its slot and spool without waiting for a call."""
+        for slot in self._slots.values():
+            if slot.kernel is kernel:
+                if not kernel.is_closing and not slot.lock.locked() and not self._lifecycle_active(slot):
+                    self._retire_in_background(slot, kernel)
+                return
 
     def _reserve(self, session_id: str) -> _Slot:
         if len(self._slots) >= self._config.max_sessions:

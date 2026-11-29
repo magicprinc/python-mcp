@@ -23,16 +23,19 @@ There is no session tool argument. For Command Code or DSH, set a unique
 
 ## Requirements
 
-- Windows 10/11, CPython 3.14+, `pip`, the `mcp` package.
+- Windows 10/11, CPython 3.14+, `uv`, the `mcp` package.
 - Use the interpreter or venv that launches the server; its site-packages are available to executed cells. User-site imports are available only when enabled.
 - Optional `PYTHON_REPL_MCP_SESSION` for hosts that do not send OpenCode
   metadata.
 
 ## Install and run
 
+`uv` is the standard installer.
+
 ```powershell
-pip install .
-python-repl-mcp
+uv venv
+uv pip install .
+uv run python-repl-mcp
 ```
 
 Configure OpenCode's MCP server entry to launch that command. The server speaks
@@ -76,8 +79,11 @@ environment allows it.
   a script (for example a matplotlib PNG) remain on disk and can be opened by the
   host's browser.
 - `stdout`/`stderr` are captured per cell, bounded to 16,384 characters each;
-  `truncated` reports a cut snapshot. Disk use by a surviving child process is
+  `truncated` reports a cut snapshot. Worker stdio is UTF-8, so Unicode text and
+  Python child output are captured intact. Disk use by a surviving child process is
   not capped.
+- If a worker dies while idle, its slot, spool and remaining descendants are
+  released; the next call starts a clean interpreter.
 - An uncaught Python exception is a normal execution report; it does not kill
   the interpreter. `os._exit()` kills the worker; the next call starts clean.
 - A timeout terminates the whole worker process tree (Windows Job Object) and

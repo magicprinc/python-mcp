@@ -74,11 +74,11 @@ def _install_input_guard() -> None:
     def guarded_input(prompt: object = "") -> str:
         raise _InputRequired("input", prompt)
 
-    def guarded_getpass(prompt: str = "Password: ", stream: object = None) -> str:
+    def guarded_getpass(prompt: str = "Password: ", stream: object = None, *, echo_char: object = None) -> str:
         raise _InputRequired("getpass", prompt)
 
     builtins.input = guarded_input
-    getpass.getpass = guarded_getpass  # type: ignore[assignment]
+    getpass.getpass = guarded_getpass
 
 
 def _sanitize(text: str) -> str:

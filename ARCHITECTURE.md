@@ -32,7 +32,7 @@ selected data and reusable `.py` files explicitly before switching if needed.
 ## 2. Public contract
 
 Target CPython 3.14+ (acceptance host: 3.14.10), libraries in the server
-interpreter/venv (user-site when enabled), pip only, native Windows; default OpenCode stdio interoperability. Use the official
+interpreter/venv (user-site when enabled), installed with `uv` (or `pip`), native Windows; default OpenCode stdio interoperability. Use the official
 `mcp` 2.3.0 `MCPServer` and its Pydantic dependency. OpenCode v2.4.2 is installed;
 its [MCP documentation](https://opencode.ai/docs/mcp-servers#context) specifies
 the per-call metadata. Verify the installed host separately from SDK fixtures.
@@ -94,12 +94,16 @@ namespace, cell evaluation and fd capture. Keep Windows handle code in a small
   replace a closing instance and only after its cleanup; remove/replace by
   object identity. Failed start follows the same rollback.
 - On Windows, create a non-inheritable Job Object with `KILL_ON_JOB_CLOSE`.
-  Run the stdlib launcher `-I -S -u`; it waits for one exact start byte and
-  exits on EOF or any other byte. Acquire and assign the launcher to the job
+  Run the stdlib launcher `-I -S -u` under the **base** interpreter
+  (`sys._base_executable`): a venv `python.exe` is a redirector that forks the
+  real process before the job assignment, which would put the tree outside the
+  job. The launcher waits for one exact start byte and exits on EOF or any other
+  byte. Acquire and assign the launcher to the job
   before sending that byte; no await between checking admission, storing
   ownership, assigning and writing the gate. Start the real worker with the
-  active interpreter, `-P -u`, verified package path and the interpreter's
-  site-packages; user-site remains available only when enabled.
+  server interpreter (passed to the launcher as an argument), `-P -u`, verified
+  package path, the interpreter's site-packages and `PYTHONIOENCODING=utf-8`;
+  user-site remains available only when enabled.
   The launcher passes fd 0/1/2 explicitly and waits on the worker's process
   handle (`Popen.wait()`), then exits with its status. It never waits for pipe
   EOF. Release the temporary Win32 process handle used for job assignment
@@ -176,7 +180,9 @@ job assignment fails closed; no weaker process-tree fallback is offered.
   control fds as non-inheritable and redirects standard input to devnull, so
   `input()` and `getpass()` raise a structured `InputRequired` execution report.
   Redirect fd 1/2 during each cell, including native
-  and ordinary inherited child output; idle writes go to devnull. Test real
+  and ordinary inherited child output; idle writes go to devnull. The worker and
+  its Python children use UTF-8 stdio so captured bytes decode as UTF-8 rather
+  than the console code page. Test real
   Windows child inheritance. Use a bounded per-stream snapshot before sending the
   normal response; on timeout/death the server reads those paths after drain,
   or reports `capture_complete=false` with a best-effort snapshot. No file
