@@ -4,14 +4,14 @@ Test the actual installed host on Windows. Use two disposable chats and an isola
 
 ## Use the same candidate
 
-- Source: `2f51804987220a3b8e2106724d5db3b0485a6e7b`.
-- Wheel: `D:\REPO\github\python-mcp\target\compat-2f51804\python_repl_mcp-0.1.4-py3-none-any.whl`.
-- SHA-256: `15bde0335580d714f4a961172bb3346139857e1e72cccb89ad33dbf3a481e288`.
+- Source: `9edff83d9f77ac49c4ad570f6f48c38439ba9591`.
+- Wheel: `D:\REPO\github\python-mcp\target\0.1.5\python_repl_mcp-0.1.5-py3-none-any.whl`.
+- SHA-256: `abc1301fa72da5ec217f2d49fb178af3a171f5724eab48782852f6afc9c107af`.
 
-The wheel has the `0.1.4` package version and is **not** the published `v0.1.4` artifact. Verify its hash before running. The candidate is already installed in a disposable environment on this machine:
+Verify the wheel's hash before running. This candidate supersedes `compat-2f51804` for host acceptance and is already installed in a disposable environment on this machine:
 
 ```text
-C:\TMP\opencode\python-repl-mcp-host-probes\candidate-2f51804\.venv\Scripts\python.exe
+C:\TMP\opencode\python-repl-mcp-host-probes\candidate-0.1.5\.venv\Scripts\python.exe
 ```
 
 If necessary, create a fresh venv with `uv venv --python C:\Z\python\python.exe <test-venv>` and install this exact wheel using `uv pip install --python <test-venv>\Scripts\python.exe <wheel>`; do not reinstall into a shared venv. Use `-P -m python_repl_mcp.server`, set `PYTHONNOUSERSITE=1`, and run cells in a new scratch directory via `PYTHON_REPL_MCP_WORKDIR`.
@@ -29,7 +29,7 @@ Use an invocation-local `--patch` in an isolated `DSH_HOME`. Replace the example
       config:
         serverName: python-repl
         transport: stdio
-        command: 'C:/TMP/opencode/python-repl-mcp-host-probes/candidate-2f51804/.venv/Scripts/python.exe'
+        command: 'C:/TMP/opencode/python-repl-mcp-host-probes/candidate-0.1.5/.venv/Scripts/python.exe'
         args: ['-P', '-m', 'python_repl_mcp.server']
         env:
           PYTHONNOUSERSITE: '1'
@@ -44,7 +44,7 @@ Start an approved isolated DSH profile that supports continuing the same chat. I
 In a **disposable, authenticated** Command Code profile, register the stdio server:
 
 ```text
-command-code mcp add python-repl -t stdio -s user -e PYTHONNOUSERSITE=1 -e PYTHON_REPL_MCP_WORKDIR=C:/TMP/opencode/cmd-repl-compat -- C:/TMP/opencode/python-repl-mcp-host-probes/candidate-2f51804/.venv/Scripts/python.exe -P -m python_repl_mcp.server
+command-code mcp add python-repl -t stdio -s user -e PYTHONNOUSERSITE=1 -e PYTHON_REPL_MCP_WORKDIR=C:/TMP/opencode/cmd-repl-compat -- C:/TMP/opencode/python-repl-mcp-host-probes/candidate-0.1.5/.venv/Scripts/python.exe -P -m python_repl_mcp.server
 ```
 
 Create that scratch directory first. On Command Code `1.93.5`, the command registered the entry in a disposable profile; an unauthenticated `-p` probe exited before a tool call. Test in a continuing chat, rather than launching a fresh headless invocation per turn.
