@@ -84,12 +84,12 @@ environment allows it.
   including overhead. Files written by a script (for example a matplotlib PNG)
   remain on disk and can be opened by the host's browser.
 - `stdout`/`stderr` are captured per cell, bounded to 16,384 characters each;
-  `truncated` reports a cut snapshot. Worker stdio is UTF-8, so Unicode text and
-  Python child output are captured intact. Disk use by a surviving child process is
-  not capped.
-- After ordinary idle exit, the server cleans up the worker tree and frees its
-  slot. The [completion plan](docs/completion-plan.md) documents an idle
-  protocol-error case that can retain the slot in v0.1.4.
+  `truncated` reports a cut snapshot, and `capture_complete=false` reports
+  unavailable output or unconfirmed cleanup of an interrupted cell. Worker stdio
+  is UTF-8. Disk use by a surviving child process is not capped.
+- After idle exit or a fatal idle protocol error, the server frees the slot
+  once it confirms the worker tree has exited. Failed capture-directory
+  deletion is logged independently of worker exit.
 - An uncaught Python exception is a normal execution report; it does not kill
   the interpreter. `os._exit()` kills the worker; the next call starts clean.
 - A timeout terminates the whole worker process tree (Windows Job Object) and
