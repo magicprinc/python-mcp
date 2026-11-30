@@ -774,3 +774,18 @@ async def test_shutdown_prevents_a_reset_lookup_from_starting_the_checker(
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await task
+
+
+async def test_close_starts_worker_termination_before_its_first_await(workdir: Path) -> None:
+    service = start_service(workdir)
+    try:
+        assert (await service.execute("a", "1", 10)).ok
+        kernel = service._slots["a"].kernel
+        coroutine = service.close()
+        coroutine.send(None)  # run the synchronous shutdown part up to its first await
+        try:
+            assert kernel.is_closing, "shutdown must begin termination before yielding"
+        finally:
+            coroutine.close()
+    finally:
+        await service.close()

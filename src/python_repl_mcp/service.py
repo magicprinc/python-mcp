@@ -424,7 +424,12 @@ class ReplService:
             # No lookup may start another helper stage after shutdown began.
             for abandoned in self._lookup_abandons:
                 abandoned.set()
-            task = asyncio.get_running_loop().create_task(self._do_close())
+            # Termination starts synchronously, before this coroutine awaits:
+            # a startup waiter that becomes runnable afterwards cannot submit.
+            slots = list(self._slots.values())
+            for slot in slots:
+                slot.kernel.request_close()
+            task = asyncio.get_running_loop().create_task(self._do_close(slots))
             self._shutdown_task = task
         cancelled = False
         while not task.done():
@@ -438,14 +443,10 @@ class ReplService:
             raise asyncio.CancelledError
         await task
 
-    async def _do_close(self) -> None:
-        """The single shutdown owner: terminate, join and sweep every resource."""
-        slots = list(self._slots.values())
+    async def _do_close(self, slots: list[_Slot]) -> None:
+        """The single shutdown owner: join and sweep the snapshotted resources."""
         # Capture the paths pending at admission; one attempt each, then drop.
         known = self._claim_retained_spools()
-        # Every owned tree starts terminating before the owner's first await.
-        for slot in slots:
-            slot.kernel.request_close()
         # Helpers are owned but terminable; cancel them so shutdown does not
         # wait for a filesystem deadline. Their cleanup confirms or reports exit.
         for helper in [task for task in self._file_readers if not task.done()]:
