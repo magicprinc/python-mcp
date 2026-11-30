@@ -880,3 +880,20 @@ async def test_ttl_arms_after_a_cancelled_startup_waiter(workdir: Path) -> None:
             with contextlib.suppress(BaseException):
                 await waiter
         await service.close()
+
+
+async def test_stale_idle_claim_does_not_stop_a_rearmed_worker(workdir: Path) -> None:
+    service = start_service(workdir, idle_timeout=10)
+    try:
+        first = await service.execute("a", "marker = 1\nimport os\nos.getpid()", 10)
+        pid = int(first.result or 0)
+        slot = service._slots["a"]
+        kernel, generation = slot.kernel, slot.generation
+        service._idle_expired(slot, generation)  # schedules the deferred claim
+        service._arm_idle(slot)  # a completing cell installs a fresh window
+        await asyncio.sleep(0.05)  # drain the stale claim
+        assert service.session_count == 1 and slot.kernel is kernel
+        assert (await service.execute("a", "marker", 10)).result == "1"
+        assert int((await service.execute("a", "os.getpid()", 10)).result or 0) == pid
+    finally:
+        await service.close()

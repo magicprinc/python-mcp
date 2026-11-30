@@ -828,6 +828,10 @@ class ReplService:
         asyncio.get_running_loop().call_soon(self._idle_claim, slot, generation)
 
     def _idle_claim(self, slot: _Slot, generation: int) -> None:
+        if slot.idle_timer is not None:
+            # The worker completed and armed a fresh window after this claim
+            # was queued; the old expiry is stale.
+            return
         if self._closed or self._slots.get(slot.session_id) is not slot or slot.generation != generation:
             return
         if slot.kernel.is_closing or not slot.kernel.is_ready:
