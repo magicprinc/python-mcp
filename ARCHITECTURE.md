@@ -78,7 +78,8 @@ state but does not roll back external effects. Never retry a cell automatically.
 
 Limits are initial defaults, not measured capacity: maximum 16 owned slots
 (including starting and closing), handshake 15 s, execution default/max above.
-No idle eviction; release unused slots with `repl_stop`. At capacity reject new
+Idle workers are stopped after 30 min (`PYTHON_REPL_MCP_IDLE_TIMEOUT`, seconds;
+0 disables); `repl_stop` releases a slot immediately. At capacity reject new
 chats; an in-place reset retains its slot. Different chats can run independently.
 
 ## 3. Process ownership and lifecycle

@@ -226,6 +226,7 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
 
 - 200,000 chars per `repl_execute` cell; 2 MiB private frame budget for
   `repl_run_file`; 16,384 chars per captured stream; 16 chats per server.
+- An idle worker stops after 30 minutes (`PYTHON_REPL_MCP_IDLE_TIMEOUT`, 0 disables).
 - No persistence across MCP server restarts.
 - Timeout/reset/stop discard in-memory state.
 - OpenCode is deployed. DSH and Command Code acceptance is owner-run in those
