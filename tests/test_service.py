@@ -6,10 +6,10 @@ import ast
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import sys
 import tempfile
-import threading
 from collections.abc import Coroutine
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -26,11 +26,13 @@ from python_repl_mcp.errors import (
     CleanupIncomplete,
     FileError,
     SessionBusy,
+    SessionDirectoryUnavailable,
     ShuttingDown,
     StaleWorker,
     StartupFailed,
 )
 from python_repl_mcp.kernel import Kernel
+from python_repl_mcp.opencode import ExitUnconfirmed, OpenCode
 from python_repl_mcp.protocol import MAX_FRAME_BYTES
 from python_repl_mcp.service import ReplService, SlotState
 
@@ -95,21 +97,21 @@ async def test_stop_during_file_read_cannot_start_a_worker(workdir: Path, monkey
     script = workdir / "script.py"
     script.write_text("from pathlib import Path" + chr(10) + "Path('ran').touch()" + chr(10), encoding="utf-8")
     ran = workdir / "ran"
-    reading, resume = threading.Event(), threading.Event()
+    reading, resume = asyncio.Event(), asyncio.Event()
     service = await start_service(workdir)
     original = service._read_script
 
-    def slow_read(path: Path) -> str:
+    async def slow_read(file_path: str, directory: Path) -> tuple[Path, str]:
         reading.set()
-        assert resume.wait(10), "the test could not release the preflight read"
-        return original(path)
+        await resume.wait()
+        return await original(file_path, directory)
 
     monkeypatch.setattr(service, "_read_script", slow_read)
     pending = None
     try:
         assert (await service.execute("a", "1", 10)).ok
         pending = asyncio.create_task(service.run_file("a", "script.py", [], 10))
-        assert await asyncio.to_thread(reading.wait, 10)
+        await asyncio.wait_for(reading.wait(), 10)
         await service.stop("a")
         resume.set()
         with pytest.raises(StaleWorker):
@@ -138,29 +140,28 @@ def script_with_marker(workdir: Path, name: str, marker: str, sentinel: str) -> 
 
 
 class ReadGate:
-    """Hold named preflight reads in their worker threads and own the test's async tasks."""
+    """Hold named preflight reads and own the test's async tasks."""
 
     def __init__(self, service: ReplService, monkeypatch: pytest.MonkeyPatch) -> None:
         self._original = service._read_script
-        self._holds: dict[str, tuple[threading.Event, threading.Event]] = {}
+        self._holds: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
         self.tasks: list[asyncio.Task[Any]] = []
         monkeypatch.setattr(service, "_read_script", self._read)
 
-    def _read(self, path: Path) -> str:
-        hold = self._holds.get(path.name)
+    async def _read(self, file_path: str, workdir: Path) -> tuple[Path, str]:
+        hold = self._holds.get(Path(file_path).name)
         if hold is not None:
             started, release = hold
             started.set()
-            if not release.wait(30):
-                raise TimeoutError(f"the test did not release the read of {path.name}")
-        return self._original(path)
+            await asyncio.wait_for(release.wait(), 30)
+        return await self._original(file_path, workdir)
 
     def hold(self, *names: str) -> None:
         for name in names:
-            self._holds[name] = (threading.Event(), threading.Event())
+            self._holds[name] = (asyncio.Event(), asyncio.Event())
 
     async def wait(self, name: str) -> None:
-        assert await asyncio.to_thread(self._holds[name][0].wait, 10), f"{name} did not reach the read barrier"
+        await asyncio.wait_for(self._holds[name][0].wait(), 10)
 
     def release(self, name: str) -> None:
         self._holds[name][1].set()
@@ -182,6 +183,306 @@ class ReadGate:
             with contextlib.suppress(BaseException):
                 await task
         await service.close()
+
+
+@pytest.mark.parametrize("replacement", ["stop", "reset", "execute"])
+async def test_pooled_cold_file_lookup_cannot_dispatch_to_a_different_worker(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    directory_a, directory_b = workdir / "a", workdir / "b"
+    for directory in (directory_a, directory_b):
+        directory.mkdir()
+    script_with_marker(directory_a, "script.py", "old-ran", "old_value")
+    entered, release = asyncio.Event(), asyncio.Event()
+    first = True
+
+    async def resolve(_host: OpenCode, _chat: str, _dispatcher: Path, **_kwargs: object) -> Path:
+        nonlocal first
+        if first:
+            first = False
+            entered.set()
+            await release.wait()
+            return directory_a
+        return directory_b
+
+    monkeypatch.setattr(OpenCode, "workdir", resolve)
+    service = await start_service(workdir, opencode=OpenCode("http://127.0.0.1:1", None))
+    gate = ReadGate(service, monkeypatch)
+    try:
+        pending = gate.spawn(service.run_file("a", "script.py", [], 10))
+        await asyncio.wait_for(entered.wait(), 10)
+        if replacement == "stop":
+            await asyncio.wait_for(service.stop("a"), 10)
+        elif replacement == "reset":
+            await asyncio.wait_for(service.reset("a"), 20)
+        else:
+            assert (await service.execute("a", "new_value = 42", 10)).ok
+        release.set()
+        with pytest.raises(StaleWorker):
+            await asyncio.wait_for(pending, 10)
+        assert not (directory_a / "old-ran").exists()
+        if replacement == "stop":
+            assert service.session_count == 0
+        else:
+            reply = await service.execute("a", "import os\n(os.getcwd(), 'old_value' in globals())", 10)
+            assert reply.ok and reply.result is not None
+            assert ast.literal_eval(reply.result) == (str(directory_b), False)
+            if replacement == "execute":
+                assert (await service.execute("a", "new_value", 10)).result == "42"
+    finally:
+        release.set()
+        await gate.finish(service)
+
+
+async def test_pooled_stop_during_first_cell_lookup_never_starts_its_worker(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def resolve(_host: OpenCode, _chat: str, _dispatcher: Path, **_kwargs: object) -> Path:
+        entered.set()
+        await release.wait()
+        return workdir
+
+    monkeypatch.setattr(OpenCode, "workdir", resolve)
+    service = await start_service(workdir, opencode=OpenCode("http://127.0.0.1:1", None))
+    gate = ReadGate(service, monkeypatch)
+    try:
+        call = gate.spawn(service.execute("a", "from pathlib import Path\nPath('late').touch()", 10))
+        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(service.stop("a"), 10)
+        release.set()
+        with pytest.raises(StaleWorker):
+            await asyncio.wait_for(call, 10)
+        assert service.session_count == 0 and not (workdir / "late").exists()
+    finally:
+        release.set()
+        await gate.finish(service)
+
+
+@pytest.mark.parametrize("fully_retired", [False, True], ids=["closing", "removed"])
+async def test_pooled_old_file_does_not_rebind_after_worker_in_new_directory_dies(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, fully_retired: bool
+) -> None:
+    a, b = workdir / "a", workdir / "b"
+    a.mkdir()
+    b.mkdir()
+    script_with_marker(a, "held.py", "old-ran", "old_value")
+    current = a
+    closing, allow_close, joining = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def resolve(_host: OpenCode, _chat: str, _dispatcher: Path, **_kwargs: object) -> Path:
+        return current
+
+    async def hold_close(_kernel: Kernel) -> None:
+        closing.set()
+        await allow_close.wait()
+
+    monkeypatch.setattr(OpenCode, "workdir", resolve)
+    service = await start_service(
+        workdir,
+        opencode=OpenCode("http://127.0.0.1:1", None),
+        hooks=Hooks(before_confirm_exit=hold_close),
+    )
+    retire = service._retire
+
+    async def observe_retirement(slot: Any) -> None:
+        joining.set()
+        await retire(slot)
+
+    monkeypatch.setattr(service, "_retire", observe_retirement)
+    gate = ReadGate(service, monkeypatch)
+    try:
+        gate.hold("held.py")
+        old = gate.spawn(service.run_file("chat", "held.py", [], 10))
+        await gate.wait("held.py")
+        current = b
+        result = await service.execute("chat", "import os\nos.getpid()", 10)
+        assert result.ok and result.result is not None
+        psutil.Process(int(result.result)).kill()
+        await asyncio.wait_for(closing.wait(), 10)
+        if fully_retired:
+            allow_close.set()
+            await wait_until(lambda: service.session_count == 0, message="worker slot removed")
+        gate.release("held.py")
+        joined = gate.spawn(joining.wait())
+        done, _ = await asyncio.wait({joined, old}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        assert done, "the old request did not advance"
+        allow_close.set()
+        with pytest.raises(StaleWorker):
+            await asyncio.wait_for(old, 10)
+        assert not (a / "old-ran").exists()
+        new = await service.execute("chat", "import os\nos.getcwd()", 10)
+        assert new.ok and new.result is not None and ast.literal_eval(new.result) == str(b)
+    finally:
+        allow_close.set()
+        await gate.finish(service)
+
+
+@pytest.mark.parametrize("operation", ["execute", "reset"])
+async def test_pooled_invalid_cli_reply_rejects_without_retaining_capacity(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    async def reply(_host: OpenCode, chat: str, _dispatcher: Path, _deadline: float) -> bytes:
+        if chat == "bad":
+            return b"[" * 30_000 + b"]" * 30_000
+        return json.dumps({"data": {"id": chat, "location": {"directory": str(workdir)}}}).encode()
+
+    monkeypatch.setenv("OPENCODE_PASSWORD", "synthetic-test-credential")
+    monkeypatch.setattr(OpenCode, "_session_reply", reply)
+    service = await start_service(
+        workdir, opencode=OpenCode("http://127.0.0.1:1", workdir / "opencode.exe"), max_sessions=1
+    )
+    try:
+        with pytest.raises(SessionDirectoryUnavailable):
+            if operation == "reset":
+                await service.reset("bad")
+            else:
+                await service.execute("bad", "1", 10)
+        assert service.session_count == 0
+        assert (await service.execute("right", "42", 10)).result == "42"
+    finally:
+        await service.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive-relative paths are a Windows form")
+async def test_pooled_drive_relative_file_is_rejected_before_any_execution(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, chat = workdir / "dispatcher", workdir / "chat"
+    for directory in (dispatcher, chat):
+        directory.mkdir()
+    script_with_marker(dispatcher, "probe.py", "dispatcher-ran", "where")
+    script_with_marker(chat, "probe.py", "chat-ran", "where")
+
+    async def resolve(_host: OpenCode, _chat: str, _dispatcher: Path, **_kwargs: object) -> Path:
+        return chat
+
+    monkeypatch.setattr(OpenCode, "workdir", resolve)
+    service = await start_service(dispatcher, opencode=OpenCode("http://127.0.0.1:1", None))
+    try:
+        with pytest.raises(FileError):
+            await service.run_file("a", "C:probe.py", [], 10)
+        assert service.session_count == 0
+        assert not (dispatcher / "dispatcher-ran").exists() and not (chat / "chat-ran").exists()
+        assert (await service.run_file("a", "probe.py", [], 10)).ok
+        assert (chat / "chat-ran").exists() and not (dispatcher / "dispatcher-ran").exists()
+        assert (await service.run_file("a", str(chat / "probe.py"), [], 10)).ok
+        assert not (dispatcher / "dispatcher-ran").exists()
+    finally:
+        await service.close()
+
+
+async def test_pooled_cancelled_caller_leaves_the_lookup_owned(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = workdir / "chat"
+    directory.mkdir()
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def resolve(_host: OpenCode, _chat: str, _dispatcher: Path, **_kwargs: object) -> Path:
+        entered.set()
+        await release.wait()
+        finished.set()
+        return directory
+
+    monkeypatch.setattr(OpenCode, "workdir", resolve)
+    service = await start_service(workdir, opencode=OpenCode("http://127.0.0.1:1", None))
+    try:
+        caller = asyncio.create_task(service.execute("a", "1", 10))
+        await asyncio.wait_for(entered.wait(), 10)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert not finished.is_set(), "the owned lookup was cancelled with its caller"
+        assert service.session_count == 0
+        release.set()
+        await asyncio.wait_for(finished.wait(), 10)
+        assert (await service.execute("a", "42", 10)).result == "42"
+    finally:
+        release.set()
+        await service.close()
+
+
+async def test_pooled_unconfirmed_helper_exit_blocks_later_lookups(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    async def resolve(_host: OpenCode, _chat: str, _dispatcher: Path, **_kwargs: object) -> Path:
+        nonlocal calls
+        calls += 1
+        raise ExitUnconfirmed("synthetic unconfirmed exit")
+
+    monkeypatch.setattr(OpenCode, "workdir", resolve)
+    service = await start_service(workdir, opencode=OpenCode("http://127.0.0.1:1", None))
+    try:
+        with pytest.raises(SessionDirectoryUnavailable):
+            await service.execute("a", "1", 10)
+        assert calls == 1 and service.session_count == 0
+        with pytest.raises(SessionDirectoryUnavailable):
+            await service.execute("b", "1", 10)
+        assert calls == 1, "another lookup started after an unconfirmed helper exit"
+        with pytest.raises(SessionDirectoryUnavailable):
+            await service.reset("a")
+        assert service.session_count == 0
+        await service.stop("a")
+    finally:
+        await service.close()
+
+
+async def test_pooled_blocked_lookups_still_keep_a_warm_chat_alive(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def resolve(_host: OpenCode, chat: str, _dispatcher: Path, **_kwargs: object) -> Path:
+        if chat == "cold":
+            raise ExitUnconfirmed("synthetic unconfirmed exit")
+        return workdir
+
+    monkeypatch.setattr(OpenCode, "workdir", resolve)
+    service = await start_service(workdir, opencode=OpenCode("http://127.0.0.1:1", None))
+    try:
+        warm = await service.execute("warm", "import os\nvalue = 41\nos.getpid()", 10)
+        assert warm.ok and warm.result is not None
+        pid = int(warm.result)
+        with pytest.raises(SessionDirectoryUnavailable):
+            await service.execute("cold", "1", 10)
+        with pytest.raises(SessionDirectoryUnavailable):
+            await service.reset("warm")
+        assert service.session_count == 1
+        kept = await service.execute("warm", "(os.getpid(), value + 1)", 10)
+        assert kept.ok and kept.result == f"({pid}, 42)"
+        await service.stop("warm")
+        assert service.session_count == 0
+    finally:
+        await service.close()
+
+
+async def test_pooled_shutdown_joins_an_owned_lookup(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def resolve(_host: OpenCode, _chat: str, _dispatcher: Path, **_kwargs: object) -> Path:
+        entered.set()
+        await release.wait()
+        return workdir
+
+    monkeypatch.setattr(OpenCode, "workdir", resolve)
+    service = await start_service(workdir, opencode=OpenCode("http://127.0.0.1:1", None))
+    caller = asyncio.create_task(service.execute("a", "1", 10))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        closing = asyncio.create_task(service.close())
+        await asyncio.sleep(0.05)
+        assert not closing.done(), "shutdown ignored the owned lookup"
+        release.set()
+        await asyncio.wait_for(closing, 10)
+    finally:
+        release.set()
+        if not caller.done():
+            caller.cancel()
+        with contextlib.suppress(BaseException):
+            await caller
 
 
 def pause_lifecycle_body(
@@ -208,26 +509,22 @@ def pause_lifecycle_body(
 def park_file_read(
     monkeypatch: pytest.MonkeyPatch, service: ReplService, order: list[str]
 ) -> tuple[asyncio.Event, asyncio.Event]:
-    """Park the first file-read await on an asyncio gate; every other thread call stays real."""
-    real_to_thread = asyncio.to_thread
+    """Park the first file read on an asyncio gate; later reads stay real."""
+    real = service._read_script
     parked, release = asyncio.Event(), asyncio.Event()
     armed = True
 
-    def filtered_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+    async def read(file_path: str, workdir: Path) -> tuple[Path, str]:
         nonlocal armed
-        if not armed or func != service._read_script:
-            return real_to_thread(func, *args, **kwargs)
+        if not armed:
+            return await real(file_path, workdir)
         armed = False
+        parked.set()
+        await release.wait()
+        order.append("read")
+        return await real(file_path, workdir)
 
-        async def wait_for_release() -> Any:
-            parked.set()
-            await release.wait()
-            order.append("read")
-            return func(*args, **kwargs)
-
-        return wait_for_release()
-
-    monkeypatch.setattr(asyncio, "to_thread", filtered_to_thread)
+    monkeypatch.setattr(service, "_read_script", read)
     return parked, release
 
 
@@ -727,7 +1024,7 @@ async def test_i01_cancelled_reset_caller_does_not_cancel_the_operation(workdir:
         await service.close()
 
 
-async def test_i01_replacement_failure_leaves_slot_reserved_and_retryable(
+async def test_i01_replacement_failure_releases_confirmed_slot_and_is_retryable(
     workdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = await start_service(workdir)
@@ -749,8 +1046,10 @@ async def test_i01_replacement_failure_leaves_slot_reserved_and_retryable(
         monkeypatch.setattr(Job, "assign", refuse_once)
         with pytest.raises(StartupFailed):
             await service.reset("a")
-        assert service.session_count == 2, "a failed replacement must keep its reserved slot"
-        assert not service._slots["a"].kernel.is_ready
+        # The refused replacement rolled back and confirmed its exit, so it no
+        # longer owns capacity; another chat keeps its slot and a retry works.
+        assert service.session_count == 1
+        assert "a" not in service._slots
         await wait_dead(old_pid)
         await wait_dead(refused_pids[0])
 
@@ -1393,11 +1692,15 @@ async def test_publish_hook_failure_rolls_back_the_launcher(workdir: Path) -> No
         await service.close()
 
 
-def test_read_script_accepts_a_bom_at_the_character_limit(tmp_path: Path) -> None:
+async def test_read_script_accepts_a_bom_at_the_character_limit(tmp_path: Path) -> None:
     service = ReplService(Config(workdir=tmp_path))
     script = tmp_path / "bom_limit.py"
     script.write_bytes(bytes([0xEF, 0xBB, 0xBF]) + ("\U00010400" * 200_000).encode("utf-8"))
-    source = service._read_script(script)
+    try:
+        path, source = await service._read_script(script.name, tmp_path)
+    finally:
+        await service.close()
+    assert path == script.resolve()
     assert len(source) == 200_000
 
 

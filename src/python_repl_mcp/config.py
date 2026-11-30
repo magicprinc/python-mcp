@@ -1,7 +1,6 @@
 """Validated runtime settings.
 
-Only the working directory is configurable through the environment; the limits
-are the architecture's initial defaults and are not a measured capacity claim.
+The limits are initial defaults and are not a measured capacity claim.
 """
 
 from __future__ import annotations
@@ -12,6 +11,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+
+from python_repl_mcp.opencode import OpenCode
 
 if TYPE_CHECKING:  # pragma: no cover - type-only import avoids a runtime cycle
     from python_repl_mcp.kernel import Kernel
@@ -24,6 +25,7 @@ MAX_SESSION_ID_CHARS: Final = 512
 AfterSpawnHook = Callable[["Kernel"], Awaitable[None]]
 BeforeConfirmExitHook = Callable[["Kernel"], Awaitable[None]]
 BeforeTransportPublishHook = Callable[["Kernel", asyncio.SubprocessTransport], Awaitable[None]]
+BeforeHelperPublishHook = Callable[[int], Awaitable[None]]
 ExecutionWaitingHook = Callable[[str], Awaitable[None]]
 
 
@@ -34,6 +36,7 @@ class Hooks:
     after_spawn: AfterSpawnHook | None = None
     before_transport_publish: BeforeTransportPublishHook | None = None
     before_confirm_exit: BeforeConfirmExitHook | None = None
+    before_helper_publish: BeforeHelperPublishHook | None = None
     execution_waiting: ExecutionWaitingHook | None = None
 
 
@@ -47,6 +50,7 @@ class Config:
     max_timeout: float = 600.0
     cleanup_timeout: float = 5.0
     hooks: Hooks | None = field(default=None)
+    opencode: OpenCode | None = None
 
 
 def load_config() -> Config:
@@ -57,4 +61,4 @@ def load_config() -> Config:
     session_id = os.environ.get(SESSION_ENV)
     if session_id is not None and (not session_id or len(session_id) > MAX_SESSION_ID_CHARS):
         raise ValueError(f"{SESSION_ENV} must be a nonempty string of at most {MAX_SESSION_ID_CHARS} characters")
-    return Config(workdir=workdir.resolve(), session_id=session_id or None)
+    return Config(workdir=workdir.resolve(), session_id=session_id or None, opencode=OpenCode.from_environment())

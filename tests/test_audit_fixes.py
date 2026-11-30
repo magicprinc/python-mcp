@@ -1,0 +1,499 @@
+"""Regressions for the completion audit: lifecycle, capture, diagnostics and file preflight."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import json
+import os
+import shutil
+import tempfile
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from conftest import wait_dead, wait_until
+from python_repl_mcp._helper import base_environment
+from python_repl_mcp.config import Config, Hooks
+from python_repl_mcp.errors import CapacityExceeded, CleanupIncomplete, FileError, StartupFailed
+from python_repl_mcp.opencode import OpenCode
+from python_repl_mcp.protocol import MAX_FRAME_BYTES
+from python_repl_mcp.service import ReplService
+
+pytestmark = pytest.mark.anyio
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def start_service(workdir: Path, **kwargs: object) -> ReplService:
+    return ReplService(Config(workdir=workdir, **kwargs))  # type: ignore[arg-type]
+
+
+async def test_failed_reset_releases_only_confirmed_capacity(workdir: Path) -> None:
+    state = {"fail": False}
+
+    async def after_spawn(_kernel: object) -> None:
+        if state["fail"]:
+            raise OSError("injected launch failure")
+
+    service = start_service(workdir, max_sessions=1, hooks=Hooks(after_spawn=after_spawn))
+    try:
+        state["fail"] = True
+        with pytest.raises(StartupFailed):
+            await service.reset("cold")
+        assert service.session_count == 0, "a failed cold reset must release its reserved slot"
+        state["fail"] = False
+        assert (await service.execute("other", "1", 10)).result == "1"
+        await service.stop("other")
+
+        assert (await service.execute("a", "kept = 'a'", 10)).ok
+        state["fail"] = True
+        with pytest.raises(StartupFailed):
+            await service.reset("a")
+        assert service.session_count == 0, "a confirmed rollback no longer owns capacity"
+        state["fail"] = False
+        assert (await service.execute("b", "42", 10)).result == "42"
+    finally:
+        await service.close()
+
+
+async def test_unconfirmed_reset_cleanup_keeps_its_capacity(workdir: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def before_confirm(_kernel: object) -> None:
+        entered.set()
+        await release.wait()
+
+    service = start_service(
+        workdir,
+        max_sessions=1,
+        cleanup_timeout=0.3,
+        hooks=Hooks(before_confirm_exit=before_confirm),
+    )
+    try:
+        assert (await service.execute("a", "1", 10)).ok
+        reset = asyncio.create_task(service.reset("a"))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            with pytest.raises(CapacityExceeded):
+                await service.execute("b", "1", 10)
+            with pytest.raises(CleanupIncomplete):
+                await asyncio.wait_for(reset, 10)
+        finally:
+            release.set()
+        assert service.session_count == 1, "an unconfirmed tree must keep its slot"
+    finally:
+        release.set()
+        await service.close()
+
+
+async def test_spool_is_attempted_once_per_operating_operation(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = start_service(workdir, max_sessions=1)
+    attempts: list[set[Path]] = []
+    real_drop = service._drop_spools
+
+    def counting(paths: set[Path]) -> None:
+        if paths:
+            attempts.append(set(paths))
+        real_drop(paths)
+
+    monkeypatch.setattr(service, "_drop_spools", counting)
+    spool: Path | None = None
+    try:
+        assert (await service.execute("a", "42", 10)).ok
+        spool = service._slots["a"].kernel._tempdir
+        assert spool is not None
+        capture = spool / "locked-output.txt"
+        capture.write_text("synthetic", encoding="utf-8")
+        with capture.open("rb"):
+            await service.stop("a")  # the path is retained during this operation
+            assert attempts == []
+            await service.stop("a")  # one attempt, still locked, logged and dropped
+            assert attempts == [{spool}]
+            assert not service._retained_spools
+            await service.stop("absent")
+            assert len(attempts) == 1, "a dropped path must not be attempted again"
+        assert spool.is_dir()
+        await service.close()
+        assert spool.is_dir(), "normal shutdown must not retry a dropped path"
+    finally:
+        if spool is not None:
+            shutil.rmtree(spool, ignore_errors=True)
+        await service.close()
+
+
+async def test_overlapping_stops_claim_a_pending_path_once(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    armed = False
+
+    async def before_confirm(kernel: object) -> None:
+        if armed and getattr(kernel, "session_id", None) == "b":
+            entered.set()
+            await release.wait()
+
+    service = start_service(workdir, hooks=Hooks(before_confirm_exit=before_confirm))
+    attempts: list[set[Path]] = []
+    real_drop = service._drop_spools
+
+    def counting(paths: set[Path]) -> None:
+        if paths:
+            attempts.append(set(paths))
+        real_drop(paths)
+
+    monkeypatch.setattr(service, "_drop_spools", counting)
+    spool: Path | None = None
+    stopping = None
+    try:
+        assert (await service.execute("a", "42", 10)).ok
+        spool = service._slots["a"].kernel._tempdir
+        assert spool is not None
+        capture = spool / "locked-output.txt"
+        capture.write_text("synthetic", encoding="utf-8")
+        with capture.open("rb"):
+            await service.stop("a")
+        assert spool.is_dir() and not attempts
+        assert (await service.execute("b", "1", 10)).ok
+        armed = True
+        stopping = asyncio.create_task(service.stop("b"))
+        await asyncio.wait_for(entered.wait(), 10)
+        await service.stop("absent")
+        assert attempts == [], "the first stop already owns the claim"
+        release.set()
+        await asyncio.wait_for(stopping, 10)
+        assert attempts == [{spool}] and not spool.exists(), "exactly one attempt while two stops overlap"
+    finally:
+        release.set()
+        if stopping is not None:
+            await asyncio.gather(stopping, return_exceptions=True)
+        if spool is not None:
+            shutil.rmtree(spool, ignore_errors=True)
+        await service.close()
+
+
+async def test_exception_location_metadata_keeps_output_and_state(workdir: Path) -> None:
+    service = start_service(workdir)
+    try:
+        pid = (await service.execute("a", "import os\nmarker = 42\nos.getpid()", 10)).result
+        code = (
+            'print("before exception")\n'
+            'error = RuntimeError("original")\n'
+            "error.lineno = True\n"
+            "error.offset = True\n"
+            "error.text = 123\n"
+            "raise error\n"
+        )
+        outcome = await service.execute("a", code, 10)
+        assert outcome.error_code == "ExecutionError"
+        assert outcome.error_type == "RuntimeError"
+        assert "before exception" in outcome.stdout
+        assert outcome.capture_complete is True
+        assert outcome.error_line is None and outcome.error_offset is None
+        state = await service.execute("a", "(marker, os.getpid())", 10)
+        assert state.result == f"(42, {pid})"
+    finally:
+        await service.close()
+
+
+async def test_unrepresentable_repr_with_hostile_class_metadata(workdir: Path) -> None:
+    service = start_service(workdir)
+    try:
+        unreadable = (
+            "class Meta(type):\n"
+            "    def __getattribute__(self, key):\n"
+            "        if key == '__name__':\n"
+            "            raise RuntimeError('name unavailable')\n"
+            "        return super().__getattribute__(key)\n"
+            "class Thing(metaclass=Meta):\n"
+            "    def __repr__(self):\n"
+            "        raise RuntimeError('repr unavailable')\n"
+            "print('before repr')\n"
+            "Thing()\n"
+        )
+        outcome = await service.execute("a", unreadable, 10)
+        assert outcome.ok is True
+        assert outcome.result is not None and outcome.result.startswith("<unrepresentable ")
+        assert "before repr" in outcome.stdout and outcome.capture_complete is True
+
+        long_name = (
+            "class LongRepr:\n"
+            "    def __repr__(self):\n"
+            "        raise RuntimeError('repr unavailable')\n"
+            "LongRepr.__name__ = 'L' * 9000\n"
+            "LongRepr()\n"
+        )
+        long_outcome = await service.execute("a", long_name, 10)
+        assert long_outcome.ok is True
+        assert long_outcome.result is not None
+        assert long_outcome.result.startswith("<unrepresentable ") and len(long_outcome.result) <= 8192
+        assert long_outcome.capture_complete is True
+    finally:
+        await service.close()
+
+
+async def test_python_flush_failure_keeps_state_and_restores_both_tables(workdir: Path) -> None:
+    service = start_service(workdir)
+    try:
+        code = (
+            "import sys\n"
+            "class Wrapper:\n"
+            "    def flush(self):\n"
+            "        raise RuntimeError('flush boom')\n"
+            "sys.stdout = Wrapper()\n"
+            "state = 'kept'\n"
+        )
+        outcome = await service.execute("a", code, 10)
+        assert outcome.ok is True
+        assert outcome.capture_complete is False, "a failed Python flush must mark capture incomplete"
+
+        check = (
+            "import sys, os, ctypes, msvcrt\n"
+            "from ctypes import wintypes\n"
+            "sys.stdout = sys.__stdout__\n"
+            "kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+            "kernel32.GetStdHandle.argtypes = [wintypes.DWORD]\n"
+            "kernel32.GetStdHandle.restype = wintypes.HANDLE\n"
+            "os.write(1, b'native-after\\n')\n"
+            "(msvcrt.get_osfhandle(1) == int(kernel32.GetStdHandle(-11 & 0xFFFFFFFF)), state)\n"
+        )
+        restored = await service.execute("a", check, 10)
+        assert restored.ok is True
+        assert "native-after" in restored.stdout and restored.capture_complete is True
+        assert ast.literal_eval(str(restored.result)) == (True, "kept")
+    finally:
+        await service.close()
+
+
+async def test_compile_recursion_is_a_structured_python_error(workdir: Path) -> None:
+    service = start_service(workdir)
+    try:
+        pid = (await service.execute("a", "import os\nmarker = 'kept'\nos.getpid()", 10)).result
+        outcome = await service.execute("a", "+".join(["1"] * 1000), 10)
+        assert outcome.error_code == "ExecutionError"
+        assert outcome.error_type == "RecursionError"
+        state = await service.execute("a", "(marker, os.getpid())", 10)
+        assert state.result == f"('kept', {pid})"
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("extra", [1, 2, 3], ids=["plus-1", "plus-2", "plus-3"])
+async def test_ascii_file_just_over_the_frame_budget_is_a_file_error(workdir: Path, extra: int) -> None:
+    script = workdir / f"over{extra}.py"
+    script.write_bytes(b"#" * (MAX_FRAME_BYTES + extra))
+    service = start_service(workdir)
+    try:
+        with pytest.raises(FileError):
+            await service.run_file("a", script.name, [], 10)
+        assert service.session_count == 0
+    finally:
+        await service.close()
+
+
+async def test_nul_in_a_file_path_is_a_file_error(workdir: Path) -> None:
+    service = start_service(workdir)
+    try:
+        with pytest.raises(FileError):
+            await service.run_file("a", "broken\x00.py", [], 10)
+        assert service.session_count == 0
+    finally:
+        await service.close()
+
+
+async def test_file_preflight_deadline_excludes_a_late_helper(workdir: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    pids: list[int] = []
+
+    async def before_publish(pid: int) -> None:
+        pids.append(pid)
+        entered.set()
+        await release.wait()
+
+    script = workdir / "probe.py"
+    script.write_text("value = 'probe'\n", encoding="utf-8")
+    service = start_service(workdir, handshake_timeout=0.5, hooks=Hooks(before_helper_publish=before_publish))
+    pending = None
+    try:
+        pending = asyncio.create_task(service.run_file("a", "probe.py", [], 10))
+        await asyncio.wait_for(entered.wait(), 10)
+        with pytest.raises(FileError):
+            await asyncio.wait_for(pending, 10)
+        assert service.session_count == 0
+        assert pids, "the helper was spawned before its deadline"
+        release.set()
+        await wait_until(lambda: not service._file_readers, message="the late file helper to be reaped")
+        await wait_dead(pids[0])
+        assert service.session_count == 0
+        service._config = replace(service._config, handshake_timeout=15.0)
+        assert (await service.run_file("a", "probe.py", [], 10)).ok
+    finally:
+        release.set()
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with contextlib.suppress(BaseException):
+                await pending
+        await service.close()
+
+
+async def test_cancelled_queued_file_read_starts_no_helper(workdir: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    pids: list[int] = []
+
+    async def before_publish(pid: int) -> None:
+        pids.append(pid)
+        entered.set()
+        await release.wait()
+
+    for name in ("one.py", "two.py"):
+        (workdir / name).write_text(f"value = {name!r}\n", encoding="utf-8")
+    service = start_service(workdir, max_sessions=1, hooks=Hooks(before_helper_publish=before_publish))
+    first = second = None
+    try:
+        first = asyncio.create_task(service.run_file("a", "one.py", [], 10))
+        await asyncio.wait_for(entered.wait(), 10)
+        second = asyncio.create_task(service.run_file("b", "two.py", [], 10))
+        await asyncio.sleep(0.05)
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        release.set()
+        assert (await asyncio.wait_for(first, 20)).ok
+        assert len(pids) == 1, "a cancelled queued read must not start another helper"
+    finally:
+        release.set()
+        for task in (first, second):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+        await service.close()
+
+
+async def test_cancelled_queued_lookup_starts_no_helper(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+
+    async def reply(_host: OpenCode, chat: str, _dispatcher: Path, _deadline: float) -> bytes:
+        calls.append(chat)
+        entered.set()
+        await release.wait()
+        return json.dumps({"data": {"id": chat, "location": {"directory": str(workdir)}}}).encode()
+
+    monkeypatch.setenv("OPENCODE_PASSWORD", "synthetic")
+    monkeypatch.setattr(OpenCode, "_session_reply", reply)
+    for name in ("one.py", "two.py"):
+        (workdir / name).write_text(f"value = {name!r}\n", encoding="utf-8")
+    service = start_service(
+        workdir,
+        max_sessions=1,
+        opencode=OpenCode("http://127.0.0.1:1", Path("C:/synthetic/opencode.exe")),
+        handshake_timeout=10,
+    )
+    first = second = None
+    try:
+        first = asyncio.create_task(service.run_file("a", "one.py", [], 10))
+        await asyncio.wait_for(entered.wait(), 10)
+        second = asyncio.create_task(service.run_file("b", "two.py", [], 10))
+        await asyncio.sleep(0.05)
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        release.set()
+        assert (await asyncio.wait_for(first, 20)).ok
+        assert calls == ["a"], "a cancelled queued lookup must not resolve another directory"
+    finally:
+        release.set()
+        for task in (first, second):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+        await service.close()
+
+
+async def test_shutdown_cancels_a_blocked_file_read_and_reaps_the_helper(workdir: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    pids: list[int] = []
+
+    async def before_publish(pid: int) -> None:
+        pids.append(pid)
+        entered.set()
+        await release.wait()
+
+    (workdir / "probe.py").write_text("value = 1\n", encoding="utf-8")
+    service = start_service(workdir, handshake_timeout=30, hooks=Hooks(before_helper_publish=before_publish))
+    pending = None
+    try:
+        pending = asyncio.create_task(service.run_file("a", "probe.py", [], 10))
+        await asyncio.wait_for(entered.wait(), 10)
+        started = time.monotonic()
+        await asyncio.wait_for(service.close(), 5)
+        assert time.monotonic() - started < 4, "shutdown must not wait for the file deadline"
+        assert pids
+        await wait_dead(pids[0])
+        assert service.session_count == 0
+    finally:
+        release.set()
+        if pending is not None and not pending.done():
+            pending.cancel()
+        if pending is not None:
+            with contextlib.suppress(BaseException):
+                await pending
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive-relative paths are a Windows form")
+async def test_standalone_drive_relative_path_keeps_the_server_drive_context() -> None:
+    repo_target = REPO_ROOT / "target"
+    if os.path.splitdrive(str(repo_target))[0].lower() == "c:":
+        pytest.skip("the repository is on the same drive as the scratch context")
+    scratch = Path("C:/TMP/opencode")
+    if not os.path.isdir(scratch):  # noqa: ASYNC240 - fixture check
+        pytest.skip("the C: scratch directory is unavailable")
+    repo_target.mkdir(exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="audit-drive-work-", dir=repo_target))
+    c_directory = Path(tempfile.mkdtemp(prefix="audit-c-drive-", dir=scratch))
+    (c_directory / "probe.py").write_text("where = 'c-drive'\n", encoding="utf-8")
+    original = os.getcwd()
+    service = start_service(work)
+    try:
+        os.chdir(c_directory)  # set this process's C: current directory
+        os.chdir(work)  # the process cwd is now on the repository drive
+        outcome = await service.run_file("a", "C:probe.py", [], 10)
+        assert outcome.ok is True
+        assert outcome.file == str((c_directory / "probe.py").resolve())
+        assert (await service.execute("a", "where", 10)).result == "'c-drive'"
+    finally:
+        os.chdir(original)
+        await service.close()
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(c_directory, ignore_errors=True)
+
+
+async def test_home_expansion_uses_the_server_environment(
+    workdir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "homeprobe.py").write_text("home_ran = True\n", encoding="utf-8")
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    service = start_service(workdir)
+    try:
+        outcome = await service.run_file("a", "~/homeprobe.py", [], 10)
+        assert outcome.ok is True
+        assert outcome.file == str((home / "homeprobe.py").resolve())
+        assert (await service.execute("a", "home_ran", 10)).result == "True"
+    finally:
+        await service.close()
+
+
+def test_helper_environment_excludes_host_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENCODE_PASSWORD", "synthetic")
+    monkeypatch.setenv("OPENCODE_USERNAME", "synthetic")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    environment = base_environment()
+    assert "OPENCODE_PASSWORD" not in environment
+    assert "OPENCODE_USERNAME" not in environment
+    assert "HTTP_PROXY" not in environment
+    assert "SYSTEMROOT" in environment

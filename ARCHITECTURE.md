@@ -84,7 +84,9 @@ OpenCode ── MCP stdio ── server/lifespan ── private pipes ── wor
 
 `server.py` owns MCP and configuration; `service.py` owns the slot map and
 admission; `kernel.py` owns child, protocol and cleanup; `worker.py` owns the
-namespace, cell evaluation and fd capture. Keep Windows handle code in a small
+namespace, cell evaluation and fd capture. `fileio.py` owns the bounded script
+preflight read; `_helper.py` owns the shared one-shot process mechanism used by
+that read and the OpenCode directory lookup. Keep Windows handle code in a small
 `_winjob.py` and gated bootstrap in `launcher.py`. No generic process framework.
 
 - All ownership and admission changes run on one asyncio event loop. Reserve
@@ -117,6 +119,15 @@ namespace, cell evaluation and fd capture. Keep Windows handle code in a small
   its exit instead of assigning or opening the gate. A failed or internally
   cancelled spawn must run the asyncio rollback and confirm exit of any child
   it created before ownership is released.
+- `repl_run_file` resolves `~` and the chat path in the server process, then
+  reads the script in one isolated interpreter (`-I -S -B`, fixed code, path as
+  an argument, no shell or user code). That helper has an absolute deadline
+  starting before its admission permit, bounded output, and explicit
+  termination plus confirmed exit. The dispatcher still validates the exact
+  worker frame before dispatch; expiry or failure is `FileError` and starts no
+  worker. Lookups and file reads use separate admission lanes and caps, so a
+  failed lookup cannot disable warm file calls; an unconfirmed helper exit
+  blocks new work in its lane.
 - Own the public `asyncio` subprocess transport (`loop.subprocess_exec`) so
   pipes can be closed explicitly. Use `SubprocessProtocol.process_exited()`
   for direct process exit independently of EOF; also handle pipe and frame
@@ -143,9 +154,11 @@ namespace, cell evaluation and fd capture. Keep Windows handle code in a small
   marks admission closed and begins termination for **all** reserved, starting,
   ready and closing slots before its first await. It shields and joins native
   spawn/rollback steps before exiting the lifespan: the final sweep alone
-  cannot reach a launcher whose transport is unpublished. This ownership
-  barrier does not wait on worker readiness or user code; a stalled OS pipe
-  setup can delay host shutdown, even though a tool waiter stays bounded.
+  cannot reach a launcher whose transport is unpublished. It cancels file-read
+  helper owners (their cleanup kills and confirms the child) and joins lookup
+  owners and lifecycle operations through their bounded deadlines. This
+  ownership barrier does not wait on worker readiness or user code; a stalled
+  OS pipe setup can delay host shutdown, even though a tool waiter stays bounded.
   The final synchronous sweep closes any remaining job handles and transports
   even if a cleanup task never ran. A close invalidates the handle for later queries.
 - Report `CleanupIncomplete` when exit/cleanup cannot be confirmed within the

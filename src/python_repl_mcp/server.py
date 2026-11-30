@@ -1,7 +1,7 @@
-"""MCP surface: three tools, session routing and result shaping.
+"""MCP surface: four tools, session routing and result shaping.
 
-The chat identity comes only from the per-call ``_meta`` payload.  It is an
-opaque dictionary key, never a path, a schema field or a diagnostic value.
+Pooled OpenCode requires chat identity in the per-call ``_meta`` payload.
+Standalone connections can fall back to a configured or per-process key.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from python_repl_mcp.config import (
 )
 from python_repl_mcp.errors import MissingSession, ReplError
 from python_repl_mcp.kernel import ExecuteOutcome
+from python_repl_mcp.opencode import valid_session_id
 from python_repl_mcp.protocol import MAX_CODE_CHARS
 from python_repl_mcp.service import ReplService
 
@@ -67,6 +68,7 @@ def _valid_session(value: object) -> bool:
 
 
 def _session_id(ctx: Context) -> str:
+    service = _service(ctx)
     meta = ctx.request_context.meta
     if meta is not None:
         values = cast("Mapping[str, object]", meta)
@@ -74,8 +76,13 @@ def _session_id(ctx: Context) -> str:
             value = values[SESSION_META_KEY]
             if not _valid_session(value):
                 raise MissingSession(f"invalid {SESSION_META_KEY!r} metadata")
-            return cast(str, value)
-    configured = _service(ctx).session_id
+            session_id = cast(str, value)
+            if service.pooled and not valid_session_id(session_id):
+                raise MissingSession(f"invalid {SESSION_META_KEY!r} metadata")
+            return session_id
+    if service.pooled:
+        raise MissingSession(f"pooled OpenCode requires {SESSION_META_KEY!r} metadata")
+    configured = service.session_id
     if configured is not None:
         if not _valid_session(configured):  # pragma: no cover - load_config validates it
             raise MissingSession("invalid PYTHON_REPL_MCP_SESSION")
@@ -214,7 +221,7 @@ def create_server(config: Config | None = None) -> MCPServer:
             Field(
                 min_length=1,
                 max_length=4_096,
-                description="Python file to run; relative paths resolve against the configured workdir.",
+                description="Python file to run; relative paths resolve against the chat's bound working directory.",
             ),
         ],
         ctx: Context,

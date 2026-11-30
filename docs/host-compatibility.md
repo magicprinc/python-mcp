@@ -4,14 +4,14 @@ Test the actual installed host on Windows. Use two disposable chats and an isola
 
 ## Use the same candidate
 
-- Source: `30e447a` on `fix/python-repl-mcp-reliability`.
-- Wheel: `D:\REPO\github\python-mcp\target\0.1.6\python_repl_mcp-0.1.6-py3-none-any.whl`.
-- SHA-256: `bc02616c6d414997c12d0a6a912cb4b0703c2441f01dbef1cc44978cc4326f76`.
+- Source: the local `0.1.7` working tree (a clean commit is recorded in the task receipt).
+- Wheel: `D:\REPO\github\python-mcp\target\0.1.7\python_repl_mcp-0.1.7-py3-none-any.whl`.
+- SHA-256: `6acd253eac4f56d4bec941cb2c3c1f09814283d07294a7447fd4c7557391e8da`.
 
-Verify the wheel's hash before running. This candidate supersedes `0.1.5` and is already installed in a disposable environment on this machine:
+Verify the wheel's hash before running. This candidate supersedes `0.1.6` and is already installed in a disposable environment on this machine:
 
 ```text
-C:\TMP\opencode\python-repl-mcp-host-probes\candidate-0.1.6\.venv\Scripts\python.exe
+C:\TMP\opencode\python-repl-mcp-host-probesudit_117\.venv\Scripts\python.exe
 ```
 
 If necessary, create a fresh venv with `uv venv --python C:\Z\python\python.exe <test-venv>` and install this exact wheel using `uv pip install --python <test-venv>\Scripts\python.exe <wheel>`; do not reinstall into a shared venv. Use `-P -m python_repl_mcp.server`, set `PYTHONNOUSERSITE=1`, and run cells in a new scratch directory via `PYTHON_REPL_MCP_WORKDIR`.
@@ -29,7 +29,7 @@ Use an invocation-local `--patch` in an isolated `DSH_HOME`. Replace the example
       config:
         serverName: python-repl
         transport: stdio
-        command: 'C:/TMP/opencode/python-repl-mcp-host-probes/candidate-0.1.6/.venv/Scripts/python.exe'
+        command: 'C:/TMP/opencode/python-repl-mcp-host-probes/audit_117/.venv/Scripts/python.exe'
         args: ['-P', '-m', 'python_repl_mcp.server']
         env:
           PYTHONNOUSERSITE: '1'
@@ -37,15 +37,15 @@ Use an invocation-local `--patch` in an isolated `DSH_HOME`. Replace the example
         cwd: 'C:/TMP/opencode/dsh-repl-compat'
 ```
 
-Start an approved isolated DSH profile that supports continuing the same chat. If testing the web profile on DSH `0.2.2-rc.5`, use `dsh web --patch <file> --no-open --port 0` in this order; omit the web launch if it is not needed. An unauthenticated `headless` probe stopped at `MISSING_CREDENTIAL` before mounting MCP; that is a blocked result, not a compatibility verdict. Signing in inside a disposable `DSH_HOME` is required before this step can run. Command Code and OpenCode 2.4.2 already passed on the exact wheel; DSH remains the only pending native receipt.
+Start an approved isolated DSH profile that supports continuing the same chat. If testing the web profile on DSH `0.2.2-rc.5`, use `dsh web --patch <file> --no-open --port 0` in this order; omit the web launch if it is not needed. An unauthenticated `headless` probe stopped at `MISSING_CREDENTIAL` before mounting MCP; that is a blocked result, not a compatibility verdict. Signing in inside a disposable `DSH_HOME` is required before this step can run. On this wheel, OpenCode 2.4.3 passed the full pooled probe and Command Code 1.93.5 passed a native single-session run (persistence, `.py` with shared state, exception retention, reset and stop). Concurrent two-chat isolation in Command Code and every DSH receipt remain pending; an unauthenticated disposable DSH profile is still a blocked result, not a compatibility verdict.
 
 ### Command Code
 
 Command Code `1.93.5` already passed natively on this wheel with a disposable local entry and the signed-in profile; do not reinstall into a live config. To repeat it, create an empty scratch directory and run from there:
 
 ```text
-command-code mcp add python-repl-016 -t stdio -s local -e PYTHONNOUSERSITE=1 -- C:/TMP/opencode/python-repl-mcp-host-probes/candidate-0.1.6/.venv/Scripts/python.exe -P -m python_repl_mcp.server
-command-code -p --no-session --skip-onboarding --trust --tools-all --max-turns 8 --output-format json "Use python-repl-016 repl_execute with code 'seed = 41', then 'seed + 1'"
+command-code mcp add python-repl-017 -t stdio -s local -e PYTHONNOUSERSITE=1 -- C:/TMP/opencode/python-repl-mcp-host-probes/audit_117/.venv/Scripts/python.exe -P -m python_repl_mcp.server
+command-code -p --no-session --skip-onboarding --trust --tools-all --max-turns 8 --output-format json "Use python-repl-017 repl_execute with code 'seed = 41', then 'seed + 1'"
 ```
 
 Use a fresh `-p --no-session` run for the second chat; it starts its own MCP process, which isolates state. A local-scope entry belongs to that scratch directory only.

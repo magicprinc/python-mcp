@@ -801,6 +801,34 @@ async def test_run_file_errors_args_and_traceback(workdir: Path, chat_id: str) -
         assert decode(await execute(session, chat_id, "1 + 1")) == 2
 
 
+async def test_run_file_accepts_a_script_above_the_lookup_output_cap(workdir: Path, chat_id: str) -> None:
+    (workdir / "big.py").write_text(
+        "#" + "x" * (300 * 1024) + "\n" + "big_ok = True\n" + "print('big-ok')\n",
+        encoding="utf-8",
+    )
+    async with connect(workdir) as session:
+        result = await call(session, "repl_run_file", chat_id, file_path="big.py")
+        payload = structured(result)
+        assert payload["ok"] is True, payload
+        assert "big-ok" in str(payload["stdout"])
+        assert decode(await execute(session, chat_id, "big_ok")) is True
+
+
+async def test_run_file_frame_budget_band_is_a_structured_file_error(workdir: Path, chat_id: str) -> None:
+    from python_repl_mcp.protocol import MAX_FRAME_BYTES
+
+    async with connect(workdir) as session:
+        server = server_process()
+        before = len(launcher_processes(server.pid))
+        for extra in (1, 2, 3):
+            name = f"frame{extra}.py"
+            (workdir / name).write_bytes(b"#" * (MAX_FRAME_BYTES + extra))
+            result = await call(session, "repl_run_file", f"{chat_id}-{extra}", file_path=name)
+            assert result.is_error is True
+            assert error_code(result) == "FileError", "the whole band must be a structured FileError"
+        assert len(launcher_processes(server.pid)) == before, "a rejected file must start no worker"
+
+
 async def test_e11_locked_capture_directory_is_retried_later(workdir: Path, chat_id: str) -> None:
     """A file open at stop must not cost the worker or its retry: release, then stop again."""
     spool_root = workdir / "spool"

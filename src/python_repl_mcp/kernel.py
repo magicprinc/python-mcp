@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import shutil
 import subprocess  # nosec B404
 import sys
@@ -20,9 +21,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, cast
 
+from pydantic import ValidationError
+
 from python_repl_mcp._winjob import Job
 from python_repl_mcp.config import Config
 from python_repl_mcp.errors import CleanupIncomplete, KernelNotReady, KernelStartError
+from python_repl_mcp.opencode import AUTH_ENV
 from python_repl_mcp.protocol import (
     CAPTURE_BYTES,
     MAX_CAPTURE_CHARS,
@@ -100,6 +104,7 @@ class Kernel:
     def __init__(self, *, session_id: str, config: Config, on_dead: Callable[[Kernel], None] | None = None) -> None:
         self.session_id = session_id
         self._config = config
+        self.workdir: Path | None = config.workdir if config.opencode is None else None
         self._on_dead = on_dead
         self._dead_reported = False
         self._loop = asyncio.get_running_loop()
@@ -169,6 +174,11 @@ class Kernel:
             raise exc
 
     async def _spawn(self) -> None:
+        if self.workdir is None:
+            raise KernelStartError("the worker has no bound chat directory")
+        environment = None
+        if self._config.opencode is not None:
+            environment = {name: value for name, value in os.environ.items() if name.upper() not in AUTH_ENV}
         if self._tempdir is None:
             self._tempdir = Path(tempfile.mkdtemp(prefix="python-repl-mcp-"))
         self._job = Job()
@@ -188,7 +198,8 @@ class Kernel:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            cwd=str(self._config.workdir),
+            cwd=str(self.workdir),
+            env=environment,
         )
         hooks = self._config.hooks
         if hooks is not None and hooks.before_transport_publish is not None:
@@ -388,15 +399,19 @@ class Kernel:
         argv: list[str] | None,
         file_mode: bool,
     ) -> Request:
-        return Request(
-            id=request_id,
-            code=code,
-            stdout=str(out_path),
-            stderr=str(err_path),
-            mode="file" if file_mode else "cell",
-            filename=filename,
-            argv=argv or [],
-        )
+        try:
+            return Request(
+                id=request_id,
+                code=code,
+                stdout=str(out_path),
+                stderr=str(err_path),
+                mode="file" if file_mode else "cell",
+                filename=filename,
+                argv=argv or [],
+            )
+        except ValidationError as exc:
+            # File preflight translates this to ``FileError`` before dispatch.
+            raise ProtocolError("the request does not fit the private frame contract") from exc
 
     async def execute(
         self,

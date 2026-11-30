@@ -94,11 +94,40 @@ def _cap(text: str, limit: int) -> str:
     return _sanitize(text)[:limit]
 
 
+def _safe_type_name(value: object) -> str:
+    """Read ``type(value).__name__`` without trusting user-defined lookups."""
+    try:
+        name = type.__getattribute__(type(value), "__name__")
+    except BaseException:
+        return "object"
+    return _cap(name, MAX_ERROR_TYPE_CHARS) if isinstance(name, str) else "object"
+
+
+def _exception_name(exc_type: type[BaseException]) -> str:
+    try:
+        name = type.__getattribute__(exc_type, "__name__")
+    except BaseException:
+        return "Exception"
+    return _cap(name, MAX_ERROR_TYPE_CHARS) if isinstance(name, str) else "Exception"
+
+
 def _safe_repr(value: object) -> str:
     try:
         return _cap(repr(value), MAX_RESULT_CHARS)
     except BaseException:  # a failing repr must not crash the worker
-        return f"<unrepresentable {type(value).__name__}>"
+        return _cap(f"<unrepresentable {_safe_type_name(value)}>", MAX_RESULT_CHARS)
+
+
+def _attribute(exc: BaseException, name: str) -> object:
+    try:
+        return getattr(exc, name)
+    except BaseException:
+        return None
+
+
+def _position(value: object) -> int | None:
+    # ``bool`` is an ``int`` subclass, but the strict wire model rejects it.
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _format_error(
@@ -106,23 +135,22 @@ def _format_error(
     exc: BaseException,
     tb: TracebackType | None,
 ) -> WorkerError:
+    name = _exception_name(exc_type)
     try:
-        message = str(exc) or exc_type.__name__
+        message = str(exc) or name
     except BaseException:
-        message = exc_type.__name__
+        message = name
     try:
         rendered = "".join(traceback.format_exception(exc_type, exc, tb))
     except BaseException:
-        rendered = f"{exc_type.__name__}: {message}"
-    line = getattr(exc, "lineno", None)
-    offset = getattr(exc, "offset", None)
-    context = getattr(exc, "text", None)
+        rendered = f"{name}: {message}"
+    context = _attribute(exc, "text")
     return WorkerError(
-        type=_cap(exc_type.__name__, MAX_ERROR_TYPE_CHARS),
+        type=name,
         message=_cap(message, MAX_MESSAGE_CHARS),
         traceback=_cap(rendered, MAX_TRACEBACK_CHARS),
-        line=line if isinstance(line, int) else None,
-        offset=offset if isinstance(offset, int) else None,
+        line=_position(_attribute(exc, "lineno")),
+        offset=_position(_attribute(exc, "offset")),
         context=_cap(context.strip(), MAX_CONTEXT_CHARS) if isinstance(context, str) else None,
     )
 
@@ -244,7 +272,7 @@ def _run_cell(
 ) -> tuple[str | None, WorkerError | None]:
     try:
         compiled, capture = _compile_cell(code, namespace, filename, file_mode=file_mode)
-    except (SyntaxError, ValueError, MemoryError) as exc:
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
         return None, _format_error(type(exc), exc, None)
 
     saved_file = namespace.get("__file__", _MISSING)
@@ -295,11 +323,16 @@ def _run_cell(
     return _safe_repr(value), None
 
 
-def _flush_streams() -> None:
+def _flush_streams() -> bool:
+    """Best-effort user-level flush; a broken wrapper is not fatal."""
+    ok = True
     for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
         if stream is not None:
-            with contextlib.suppress(AttributeError, OSError, ValueError):
+            try:
                 stream.flush()
+            except BaseException:
+                ok = False
+    return ok
 
 
 def _standard_handle(fd: int) -> int:
@@ -321,10 +354,12 @@ def _redirect(fd: int, which: int) -> None:
     _set_std_handle(_STD_HANDLE[which], _standard_handle(which))
 
 
-def _restore(devnull: int) -> None:
-    _flush_streams()
+def _restore(devnull: int) -> bool:
+    """Restore both descriptor tables; report whether user streams flushed."""
+    flushed = _flush_streams()
     _redirect(devnull, 1)
     _redirect(devnull, 2)
+    return flushed
 
 
 def _open_capture(path: str) -> int:
@@ -373,6 +408,7 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
             with contextlib.suppress(BaseException):
                 _restore(devnull)
             raise _WorkerFatal("capture redirection failed") from exc
+        flushed = True
         try:
             result, error = _run_cell(
                 request.code,
@@ -383,7 +419,9 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
             )
         finally:
             try:
-                _restore(devnull)
+                # A Python-level flush failure loses the trailing user output but
+                # never the descriptors or the namespace.
+                flushed = _restore(devnull)
             except BaseException as exc:
                 raise _WorkerFatal("capture redirection could not be restored") from exc
     finally:
@@ -392,7 +430,7 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
     stdout, stdout_cut, stdout_ok = _snapshot(request.stdout)
     stderr, stderr_cut, stderr_ok = _snapshot(request.stderr)
     truncated = stdout_cut or stderr_cut
-    capture_complete = stdout_ok and stderr_ok
+    capture_complete = stdout_ok and stderr_ok and flushed
     if error is not None:
         return Reply(
             id=request.id,

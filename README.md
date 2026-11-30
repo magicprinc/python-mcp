@@ -18,7 +18,7 @@ and acceptance on OpenCode, DSH and Command Code.
 | `repl_reset()` | End the chat's interpreter and wait for a clean replacement to be ready. |
 | `repl_stop()` | End the chat's interpreter without replacement. |
 
-Session resolution: OpenCode's `_meta["ai.opencode/sessionID"]` when present;
+Standalone session resolution: OpenCode's `_meta["ai.opencode/sessionID"]` when present;
 otherwise `PYTHON_REPL_MCP_SESSION`; otherwise the per-process `"default"` key.
 There is no session tool argument. On a host without per-call metadata,
 run one server process per chat to isolate state. An environment variable is
@@ -67,22 +67,68 @@ For calls made on behalf of a chat, OpenCode supplies
 `_meta["ai.opencode/sessionID"]`. A host that starts a separate server for each
 chat can use the `"default"` key without setting `PYTHON_REPL_MCP_SESSION`.
 
-`PYTHON_REPL_MCP_WORKDIR` selects the working directory for executed cells
+In standalone mode, `PYTHON_REPL_MCP_WORKDIR` selects the working directory for executed cells
 (defaults to the server's current directory). The server's `PYTHONPATH` is
 prepended with the installed package path for the worker; the worker uses the
 server interpreter and its site-packages, with user-site enabled only when the
 environment allows it.
+
+### Share one server across OpenCode projects
+
+For a local authenticated OpenCode 2.4.3 service, use the same entry, command,
+environment and absolute `cwd` in each project. The verified setup uses
+OpenCode's [runtime API](https://opencode.ai/docs/api): register `python-repl`
+in each location with `PUT /api/experimental/mcp/python-repl`, wrapping the
+following entry in `{"config": ...}`.
+
+```json
+{
+  "type": "local",
+  "protocol": "2026-07-28",
+  "pool": true,
+  "disabled": true,
+  "codemode": false,
+  "cwd": "D:/repl-dispatcher",
+  "command": ["D:/repl-dispatcher/.venv/Scripts/python.exe", "-P", "-B", "-m", "python_repl_mcp.server"],
+  "environment": {
+    "PYTHONNOUSERSITE": "1",
+    "PYTHON_REPL_MCP_OPENCODE_SERVER": "http://127.0.0.1:4321",
+    "PYTHON_REPL_MCP_OPENCODE_CLI": "C:/path/to/native/opencode.exe"
+  }
+}
+```
+
+Use the actual loopback address of the owning service and the absolute path to
+its native CLI executable. The dispatcher must inherit the service's
+`OPENCODE_PASSWORD` from the launch environment. It is excluded from the
+worker environment. Keep `disabled: true` and connect the registered entry
+when the project needs Python: `POST /api/experimental/mcp/python-repl/connect`
+for that location. This avoids starting the dispatcher at project open.
+
+In pooled mode each request needs OpenCode's chat metadata. The first
+execution (or explicit reset) binds the worker to the chat directory returned
+by OpenCode. That binding also governs relative `repl_run_file` paths until the
+worker is replaced, even if a cell calls `os.chdir()`. A drive-relative path
+such as `C:script.py` is rejected as ambiguous; use a path relative to the chat
+directory or a fully qualified one. A failed lookup returns
+`SessionDirectoryUnavailable`. `repl_stop()` ends only the calling chat's
+worker; disconnect the MCP entry only when you intend to close the connection.
+If a directory helper cannot confirm its own exit after termination, further
+pooled lookups are refused until the MCP server restarts; running chats and
+`repl_stop()` keep working, while new chats and `repl_reset()` are refused.
 
 ## Behaviour and limits
 
 - `input()` and `getpass()` return a structured `InputRequired` report. Ask in
   chat only for non-secret input. Use an approved local mechanism for secrets;
   do not put them in chat, Python cells or tool arguments.
-- `repl_run_file` resolves relative paths against the configured workdir and
+- `repl_run_file` resolves relative paths against the worker's bound workdir and
   restores the previous `__file__`/`sys.argv` after the script. File and argument
   size are checked before a worker starts, with a private frame cap of 2 MiB
-  including overhead. Files written by a script (for example a matplotlib PNG)
-  remain on disk and can be opened by the host's browser.
+  including overhead. The read runs in a short-lived isolated interpreter under
+  the 15 s startup budget; expiry is a `FileError` and starts no worker. Files
+  written by a script (for example a matplotlib PNG) remain on disk and can be
+  opened by the host's browser.
 - `stdout`/`stderr` are captured per cell, bounded to 16,384 characters each;
   `truncated` reports a cut snapshot, and `capture_complete=false` reports
   unavailable output or unconfirmed cleanup of an interrupted cell. Worker stdio

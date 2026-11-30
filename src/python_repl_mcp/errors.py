@@ -23,6 +23,10 @@ class MissingSession(ReplError):
     code = "MissingSession"
 
 
+class SessionDirectoryUnavailable(ReplError):
+    code = "SessionDirectoryUnavailable"
+
+
 class SessionBusy(ReplError):
     code = "SessionBusy"
 
