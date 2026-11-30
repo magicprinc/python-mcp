@@ -226,8 +226,8 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
   `repl_run_file`; 16,384 chars per captured stream; 16 chats per server.
 - No persistence across MCP server restarts.
 - Timeout/reset/stop discard in-memory state.
-- This handover targets OpenCode. DSH and Command Code acceptance is a separate
-  follow-up; a shared server without per-call metadata shares interpreter state.
+- OpenCode is deployed. DSH and Command Code acceptance is owner-run in those
+  agents; a shared server without per-call metadata shares interpreter state.
 - Stop/reset preserves readable partial output even when cleanup accounting fails
   (`capture_9` fixed).
 - No callbacks/events, broker, or agent-to-agent messaging in this release.
