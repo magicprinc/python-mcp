@@ -661,7 +661,8 @@ class Kernel:
         except FileNotFoundError:
             pass
         except OSError as exc:
-            _LOGGER.warning("could not remove REPL capture directory %s (%s)", path.name, type(exc).__name__)
+            # A late inherited writer may still hold it; the service retries once.
+            _LOGGER.info("deferring REPL capture directory %s (%s)", path.name, type(exc).__name__)
             self._retired_spool = path
             return
         self._tempdir = None

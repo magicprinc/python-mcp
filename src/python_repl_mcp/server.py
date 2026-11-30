@@ -191,7 +191,10 @@ def create_server(config: Config | None = None) -> MCPServer:
             Field(
                 min_length=1,
                 max_length=MAX_CODE_CHARS,
-                description="Complete Python source for one cell; the final expression is returned.",
+                description=(
+                    "Complete Python source for one cell. The final expression value is returned; "
+                    "a lone string literal is a docstring and has no result."
+                ),
             ),
         ],
         ctx: Context,
@@ -206,7 +209,7 @@ def create_server(config: Config | None = None) -> MCPServer:
             ),
         ] = DEFAULT_TIMEOUT_SECONDS,
     ) -> Annotated[CallToolResult, ResultModel]:
-        """Run one Python cell in this chat's persistent interpreter."""
+        """Run one Python cell; returns the final expression value when present."""
         try:
             session_id = _session_id(ctx)
             outcome = await _service(ctx).execute(session_id, code, timeout_seconds)
@@ -243,7 +246,7 @@ def create_server(config: Config | None = None) -> MCPServer:
             ),
         ] = DEFAULT_TIMEOUT_SECONDS,
     ) -> Annotated[CallToolResult, ResultModel]:
-        """Run a Python file in this chat's persistent interpreter and namespace."""
+        """Run a Python file in this chat's persistent namespace; no trailing expression value is reported."""
         try:
             session_id = _session_id(ctx)
             outcome = await _service(ctx).run_file(session_id, file_path, args, timeout_seconds)
