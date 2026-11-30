@@ -70,7 +70,8 @@ OpenCode `_meta["ai.opencode/sessionID"]` when present, then
 ### Command Code
 
 Candidate `mcpServers` entry (verify against the installed Command Code
-version before use; full host acceptance is pending):
+version before use). Command Code 1.93.5 passed a native single-session run on
+the 0.1.7 wheel; concurrent two-chat isolation is still pending:
 
 ```json
 {
@@ -91,7 +92,8 @@ version before use; full host acceptance is pending):
 
 ### DSH
 
-Candidate `dsh-mcp-client` row (full host acceptance is pending):
+Candidate `dsh-mcp-client` row (full host acceptance is pending; an isolated
+0.2.2-rc.5 profile stopped at `MISSING_CREDENTIAL` before mounting MCP):
 
 ```yaml
 - insert:
@@ -188,9 +190,9 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
   `repl_run_file`; 16,384 chars per captured stream; 16 chats per server.
 - No persistence across MCP server restarts.
 - Timeout/reset/stop discard in-memory state.
-- Command Code and DSH have documented candidate setups; native multi-chat
-  acceptance still needs to be run. A shared server without per-call metadata
-  shares interpreter state.
+- Command Code 1.93.5 passed a native single-session run on the 0.1.7 wheel;
+  concurrent two-chat acceptance and every DSH receipt still need to be run. A
+  shared server without per-call metadata shares interpreter state.
 - Stop/reset preserves readable partial output even when cleanup accounting fails
   (`capture_9` fixed).
 - No callbacks/events, broker, or agent-to-agent messaging in this release.
