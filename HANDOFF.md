@@ -33,7 +33,7 @@ uv pip install --python $python D:\REPO\github\python-mcp\target\0.1.8\python_re
 Install into the interpreter that launches the server. Installing into a
 shared venv or changing a live host's wiring is a separate rollout step.
 
-Expected version: `0.1.8` (SHA-256 `36b58abf7287d6d8b01fb1220e1b0dccc60082a9b96e48ee0a7fa466a54bb3fc`).
+Expected version: `0.1.8` (SHA-256 `b93929f246d71e3ad563b2e18c439356017814ab82aaad297a63482fae63c2c1`).
 
 Requirements: Windows 10/11, CPython 3.14.x, `uv`, `mcp==2.3.0`,
 `pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its
