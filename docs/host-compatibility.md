@@ -4,9 +4,9 @@ Test the actual installed host on Windows. Use two disposable chats and an isola
 
 ## Use the same candidate
 
-- Source: local commit `eaf77d1`.
-- Wheel: `D:\REPO\github\python-mcp\target\0.2.1\python_repl_mcp-0.2.1-py3-none-any.whl`.
-- SHA-256: `66ef6cdd71789cce90ae2dc648f816f6071f9706ab17ae08e219c309f88066dd`.
+- Source: local commit `0220d75`.
+- Wheel: `D:\REPO\github\python-mcp\target\0.2.2\python_repl_mcp-0.2.2-py3-none-any.whl`.
+- SHA-256: `59846892b6f7d7a5cd39686cd9ebbc96d78d8e1240b6e0a3c9431fab7418021d`.
 
 Verify the wheel's hash before running. This candidate supersedes `0.1.7` and is already installed in a disposable environment on this machine:
 

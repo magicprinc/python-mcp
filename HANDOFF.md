@@ -1,4 +1,4 @@
-# Agent handoff — python-repl-mcp 0.2.1
+# Agent handoff — python-repl-mcp 0.2.2
 
 Repository: <https://github.com/magicprinc/python-mcp>
 Previous published version: `v0.1.4`
@@ -26,14 +26,14 @@ venv and install the candidate wheel:
 ```powershell
 uv venv --python 3.14 .venv
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
-uv pip install --python $python D:\REPO\github\python-mcp\target\0.2.1\python_repl_mcp-0.2.1-py3-none-any.whl
+uv pip install --python $python D:\REPO\github\python-mcp\target\0.2.2\python_repl_mcp-0.2.2-py3-none-any.whl
 & $python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
 Install into the interpreter that launches the server. Installing into a
 shared venv or changing a live host's wiring is a separate rollout step.
 
-Expected version: `0.2.1` (SHA-256 `66ef6cdd71789cce90ae2dc648f816f6071f9706ab17ae08e219c309f88066dd`).
+Expected version: `0.2.2` (SHA-256 `59846892b6f7d7a5cd39686cd9ebbc96d78d8e1240b6e0a3c9431fab7418021d`).
 
 Requirements: Windows 10/11, CPython 3.14.x, `uv`, `mcp==2.3.0`,
 `pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its
@@ -128,7 +128,7 @@ process-wide environment key is set.
 
 The verified desktop setup uses one dispatcher for every connected location:
 
-- dispatcher venv: `C:/Z/pyrepl-dispatcher/.venv` with `python-repl-mcp 0.2.1`;
+- dispatcher venv: `C:/Z/pyrepl-dispatcher/.venv` with `python-repl-mcp 0.2.2`;
 - cells import the dispatcher venv site-packages; install extra libraries there.
   An editable `.pth` install only becomes visible after `repl_reset()` (a new worker).
 - entry: `pool: true`, `disabled: true`, `cwd: C:/Z/pyrepl-dispatcher`;
