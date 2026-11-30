@@ -130,8 +130,11 @@ process-wide environment key is set.
 repl_execute("x = 41; x + 1")   -> result 42
 repl_execute("x + 2")           -> result 43
 repl_reset()
-repl_execute("'clean'")         -> result 'clean'
+repl_execute("str('clean')")    -> result 'clean'
 ```
+
+A cell that is only a string literal is a Python docstring and has no display
+value; use `str('clean')` or another expression when you need a result.
 
 `fresh_kernel` marks the first cell executed in an interpreter, including one
 already started by `repl_reset()`.
@@ -199,6 +202,9 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
   captured intact; a child writing raw bytes in another code page is replaced.
 - Local trust only: cells can read/write the user's files and network. Do not
   run untrusted code or expose the server to untrusted users.
+- Running the full E2E suite requires the local test profile's `atlawire` and
+  `matplotlib`. They are test-only and deliberately not runtime dependencies; a
+  clean venv without them fails only those two E2E scripts.
 
 ## Troubleshooting
 
@@ -209,7 +215,12 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
 - `python-repl-mcp` not found: launch the interpreter used to install the
   package with `-P -m python_repl_mcp.server`.
 - Empty/odd result after `repl_execute`: call `repl_execute` again with a simple
-  expression, or `repl_reset()` for a clean interpreter.
+  expression, or `repl_reset()` for a clean interpreter. A lone string literal
+  is a docstring and has no display value; use `str(value)`.
+- `could not remove REPL capture directory ... (PermissionError)` after a timeout
+  or crash is the deferred-cleanup path: the path is retried once by the next
+  `repl_stop()` or normal shutdown, then logged and dropped. It is not a worker
+  or slot leak.
 - Server diagnostics go to stderr; stdout is reserved for MCP JSON-RPC.
 
 ## Compatibility and rollback
