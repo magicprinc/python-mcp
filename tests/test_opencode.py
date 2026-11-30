@@ -154,3 +154,41 @@ def test_helper_environments_keep_the_host_credential_out_of_the_checker(
     assert cli["OPENCODE_USERNAME"] == "synthetic-test-user"
     assert "HTTP_PROXY" not in {name.upper() for name in cli}
     assert "HTTP_PROXY" not in {name.upper() for name in checker}
+
+
+def test_auto_server_uses_the_native_background_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYTHON_REPL_MCP_OPENCODE_SERVER", "auto")
+    monkeypatch.setenv("PYTHON_REPL_MCP_OPENCODE_CLI", "C:/synthetic/opencode.exe")
+    host = OpenCode.from_environment()
+    assert host is not None and host.server is None and host.cli is not None
+
+
+async def test_auto_session_reply_omits_the_server_flag(monkeypatch: pytest.MonkeyPatch, workdir: Path) -> None:
+    host = OpenCode(None, Path("C:/synthetic/opencode.exe"))
+    seen: list[list[str]] = []
+
+    async def run(_host: OpenCode, argv: list[str], **_kwargs: object) -> tuple[int, bytes]:
+        seen.append(argv)
+        return 0, b"{}"
+
+    monkeypatch.setattr(OpenCode, "_run", run)
+    deadline = asyncio.get_running_loop().time() + 5
+    assert await host._session_reply("ses_auto", workdir, deadline) == b"{}"
+    assert seen and "--server" not in seen[0] and "session.get" in seen[0]
+
+
+async def test_auto_lookup_does_not_require_a_password(monkeypatch: pytest.MonkeyPatch, workdir: Path) -> None:
+    monkeypatch.delenv("OPENCODE_PASSWORD", raising=False)
+    host = OpenCode(None, Path("C:/synthetic/opencode.exe"))
+
+    async def reply(_host: OpenCode, _session: str, _dispatcher: Path, _deadline: float, **_kwargs: object) -> bytes:
+        return reply_for("ses_auto", workdir)
+
+    async def is_directory(
+        _host: OpenCode, _path: Path, _dispatcher: Path, _deadline: float, *_args: object, **_kwargs: object
+    ) -> bool:
+        return True
+
+    monkeypatch.setattr(OpenCode, "_session_reply", reply)
+    monkeypatch.setattr(OpenCode, "_is_directory", is_directory)
+    assert await host.workdir("ses_auto", workdir) == workdir

@@ -861,3 +861,25 @@ async def test_e11_locked_capture_directory_is_retried_later(workdir: Path, chat
         assert decode(await execute(session, b_chat, "7 * 6")) == 42
         assert int(str(decode(await execute(session, b_chat, "os.getpid()")))) == b_pid
     assert not spool.exists()
+
+
+async def test_result_metadata_kernel_workdir_and_truncation(workdir: Path, chat_id: str) -> None:
+    async with connect(workdir) as session:
+        first = structured(await execute(session, chat_id, '{"a": 1}'))
+        assert first["result_json"] == {"a": 1}
+        assert first["result_type"] == "dict" and first["result_truncated"] is False
+        assert isinstance(first["kernel_id"], str) and len(first["kernel_id"]) == 8
+        assert Path(str(first["workdir"])).resolve() == workdir.resolve()  # noqa: ASYNC240 - test path check
+
+        second = structured(await execute(session, chat_id, "1"))
+        assert second["kernel_id"] == first["kernel_id"]
+
+        assert structured(await call(session, "repl_reset", chat_id))["ok"] is True
+        fresh = structured(await execute(session, chat_id, "1"))
+        assert fresh["kernel_id"] != first["kernel_id"] and fresh["fresh_kernel"] is True
+
+        none = structured(await execute(session, chat_id, "None"))
+        assert none["result_type"] == "NoneType" and "result" not in none
+
+        long = structured(await execute(session, chat_id, "'x' * 20_000"))
+        assert long["result_truncated"] is True and len(str(long["result"])) == 8_192

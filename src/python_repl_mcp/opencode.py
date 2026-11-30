@@ -59,7 +59,7 @@ def _checker_python() -> str:
 
 @dataclass(frozen=True, slots=True)
 class OpenCode:
-    server: str
+    server: str | None
     cli: Path | None
 
     @classmethod
@@ -67,9 +67,12 @@ class OpenCode:
         server = os.environ.get(SERVER_ENV)
         if server is None:
             return None
-        address = re.fullmatch(r"http://(?:127\.0\.0\.1|\[::1\]):([0-9]{1,5})", server)
-        if address is None or not 0 < int(address[1]) <= 65535:
-            raise ValueError(f"{SERVER_ENV} must be a literal loopback HTTP endpoint with a port")
+        if server.strip().lower() == "auto":
+            server = None
+        else:
+            address = re.fullmatch(r"http://(?:127\.0\.0\.1|\[::1\]):([0-9]{1,5})", server)
+            if address is None or not 0 < int(address[1]) <= 65535:
+                raise ValueError(f"{SERVER_ENV} must be 'auto' or a literal loopback HTTP endpoint with a port")
         executable = os.environ.get(CLI_ENV)
         cli = Path(executable) if executable else None
         if cli is not None and (not cli.is_absolute() or cli.suffix.lower() != ".exe"):
@@ -85,8 +88,10 @@ class OpenCode:
         abandoned: asyncio.Event | None = None,
         before_publish: BeforePublish | None = None,
     ) -> Path:
-        if self.cli is None or not os.environ.get(AUTH_ENV[0]):
-            raise SessionDirectoryUnavailable("pooled OpenCode requires a native CLI and host authentication")
+        if self.cli is None or (self.server is not None and not os.environ.get(AUTH_ENV[0])):
+            raise SessionDirectoryUnavailable(
+                "pooled OpenCode requires a native CLI; an explicit endpoint also requires host authentication"
+            )
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + _LOOKUP_SECONDS
         try:
@@ -112,16 +117,12 @@ class OpenCode:
         deadline: float,
         before_publish: BeforePublish | None = None,
     ) -> bytes:
+        argv = [str(self.cli), "api"]
+        if self.server is not None:
+            argv.extend(["--server", self.server])
+        argv.extend(["session.get", "--param", f"sessionID={session_id}"])
         status, output = await self._run(
-            [
-                str(self.cli),
-                "api",
-                "--server",
-                self.server,
-                "session.get",
-                "--param",
-                f"sessionID={session_id}",
-            ],
+            argv,
             cwd=dispatcher_workdir,
             env=_cli_environment(),
             deadline=deadline,
