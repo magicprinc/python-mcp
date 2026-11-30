@@ -41,11 +41,11 @@ Start an approved isolated DSH profile that supports continuing the same chat. I
 
 ### Command Code
 
-Command Code `1.93.5` already passed natively on this wheel with a disposable local entry and the signed-in profile; do not reinstall into a live config. To repeat it, create an empty scratch directory and run from there:
+Command Code `1.93.5` has a candidate local-scope setup; native same-wheel acceptance is still pending (the owner defers it). A 2026-11-30 attempt exposed the live `python-repl` entry (`mcp__python-repl__*`), which ran `python_repl_mcp 0.1.4`, so it was rejected and is not a pass. Before counting a run, confirm the transcript's tool prefix belongs to the scratch entry and the REPL reports version `0.1.10` from the scratch venv. Do not reinstall into a live config. Create an empty scratch directory and run from there:
 
 ```text
-command-code mcp add python-repl-018 -t stdio -s local -e PYTHONNOUSERSITE=1 -- C:/TMP/opencode/python-repl-mcp-host-probes/audit_110/.venv/Scripts/python.exe -P -m python_repl_mcp.server
-command-code -p --no-session --skip-onboarding --trust --tools-all --max-turns 8 --output-format json "Use python-repl-018 repl_execute with code 'seed = 41', then 'seed + 1'"
+command-code mcp add python-repl-019 -t stdio -s local -e PYTHONNOUSERSITE=1 -- C:/TMP/opencode/python-repl-mcp-host-probes/audit_110/.venv/Scripts/python.exe -P -m python_repl_mcp.server
+command-code -p --no-session --skip-onboarding --trust --tools-all --max-turns 8 --output-format json "Use python-repl-019 repl_execute with code 'seed = 41', then 'seed + 1'"
 ```
 
 Use a fresh `-p --no-session` run for the second chat; it starts its own MCP process, which isolates state. A local-scope entry belongs to that scratch directory only.
