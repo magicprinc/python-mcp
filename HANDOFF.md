@@ -1,4 +1,4 @@
-# Agent handoff — python-repl-mcp 0.1.7
+# Agent handoff — python-repl-mcp 0.1.8
 
 Repository: <https://github.com/magicprinc/python-mcp>
 Previous published version: `v0.1.4`
@@ -26,14 +26,14 @@ venv and install the candidate wheel:
 ```powershell
 uv venv --python 3.14 .venv
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
-uv pip install --python $python D:\REPO\github\python-mcp\target\0.1.7\python_repl_mcp-0.1.7-py3-none-any.whl
+uv pip install --python $python D:\REPO\github\python-mcp\target\0.1.8\python_repl_mcp-0.1.8-py3-none-any.whl
 & $python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
 Install into the interpreter that launches the server. Installing into a
 shared venv or changing a live host's wiring is a separate rollout step.
 
-Expected version: `0.1.7` (SHA-256 `6acd253eac4f56d4bec941cb2c3c1f09814283d07294a7447fd4c7557391e8da`).
+Expected version: `0.1.8` (SHA-256 `36b58abf7287d6d8b01fb1220e1b0dccc60082a9b96e48ee0a7fa466a54bb3fc`).
 
 Requirements: Windows 10/11, CPython 3.14.x, `uv`, `mcp==2.3.0`,
 `pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its
@@ -69,9 +69,9 @@ OpenCode `_meta["ai.opencode/sessionID"]` when present, then
 
 ### Command Code
 
-Candidate `mcpServers` entry (verify against the installed Command Code
-version before use). Command Code 1.93.5 passed a native single-session run on
-the 0.1.7 wheel; concurrent two-chat isolation is still pending:
+Candidate `mcpServers` entry. DSH and Command Code acceptance is deferred to a
+separate follow-up after this OpenCode handover (owner `ship_130`); the entry
+below is a candidate, not a same-wheel pass:
 
 ```json
 {
@@ -92,8 +92,8 @@ the 0.1.7 wheel; concurrent two-chat isolation is still pending:
 
 ### DSH
 
-Candidate `dsh-mcp-client` row (full host acceptance is pending; an isolated
-0.2.2-rc.5 profile stopped at `MISSING_CREDENTIAL` before mounting MCP):
+Candidate `dsh-mcp-client` row (acceptance deferred; an isolated 0.2.2-rc.5
+profile previously stopped at `MISSING_CREDENTIAL` before mounting MCP):
 
 ```yaml
 - insert:
@@ -190,9 +190,8 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
   `repl_run_file`; 16,384 chars per captured stream; 16 chats per server.
 - No persistence across MCP server restarts.
 - Timeout/reset/stop discard in-memory state.
-- Command Code 1.93.5 passed a native single-session run on the 0.1.7 wheel;
-  concurrent two-chat acceptance and every DSH receipt still need to be run. A
-  shared server without per-call metadata shares interpreter state.
+- This handover targets OpenCode. DSH and Command Code acceptance is a separate
+  follow-up; a shared server without per-call metadata shares interpreter state.
 - Stop/reset preserves readable partial output even when cleanup accounting fails
   (`capture_9` fixed).
 - No callbacks/events, broker, or agent-to-agent messaging in this release.
