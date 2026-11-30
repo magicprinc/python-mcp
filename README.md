@@ -76,10 +76,12 @@ environment allows it.
 ### Share one server across OpenCode projects
 
 For a local authenticated OpenCode 2.4.3 service, use the same entry, command,
-environment and absolute `cwd` in each project. The verified setup uses
-OpenCode's [runtime API](https://opencode.ai/docs/api): register `python-repl`
-in each location with `PUT /api/experimental/mcp/python-repl`, wrapping the
-following entry in `{"config": ...}`.
+environment and absolute `cwd` in each project. With `pool: true` and identical
+entries, connected locations share **one** dispatcher process; each chat still
+gets its own worker on first use. The verified setup uses OpenCode's
+[runtime API](https://opencode.ai/docs/api): register `python-repl` in each
+location with `PUT /api/experimental/mcp/python-repl`, wrapping the following
+entry in `{"config": ...}`.
 
 ```json
 {
