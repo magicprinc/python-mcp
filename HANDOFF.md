@@ -147,7 +147,8 @@ opencode-cli api mcp.list --param "location[directory]=<project>"
 opencode-cli api experimental.mcp.disconnect --param server=python-repl --param "location[directory]=<project>"
 ```
 
-One dispatcher was observed serving two locations; it survived `repl_stop`,
+With `disabled: true`, the tools are absent from the agent catalog until the
+explicit Connect. One dispatcher was observed serving two locations; it survived `repl_stop`,
 which removed only the chat's worker. Use `auto` for the desktop background
 service; an explicit loopback endpoint requires `OPENCODE_PASSWORD` in the
 dispatcher launch environment.

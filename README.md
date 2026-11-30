@@ -107,7 +107,9 @@ owning service; that mode requires the dispatcher to inherit the service's
 `OPENCODE_PASSWORD`. In both modes the credential is excluded from the worker
 environment. Keep `disabled: true` and connect the registered entry when the
 project needs Python: `POST /api/experimental/mcp/python-repl/connect` for that
-location. This avoids starting the dispatcher at project open.
+location. This avoids starting the dispatcher at project open; until Connect,
+the `python-repl` tools are absent from the agent catalog, so tell the agent to
+use them only after the explicit connection.
 
 ```json
 {
