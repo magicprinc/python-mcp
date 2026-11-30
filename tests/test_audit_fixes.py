@@ -789,3 +789,20 @@ async def test_close_starts_worker_termination_before_its_first_await(workdir: P
             coroutine.close()
     finally:
         await service.close()
+
+
+async def test_execution_reports_kernel_workdir_type_and_json(workdir: Path) -> None:
+    service = start_service(workdir)
+    try:
+        outcome = await service.execute("a", '{"a": 1}', 10)
+        assert outcome.result == "{'a': 1}"
+        assert outcome.result_type == "dict" and outcome.result_json == '{"a": 1}'
+        assert outcome.kernel_id and len(outcome.kernel_id) == 8
+        assert outcome.workdir == str(workdir)
+        same = await service.execute("a", "1", 10)
+        assert same.kernel_id == outcome.kernel_id
+        await service.reset("a")
+        fresh = await service.execute("a", "1", 10)
+        assert fresh.kernel_id != outcome.kernel_id and fresh.fresh_kernel is True
+    finally:
+        await service.close()

@@ -16,6 +16,7 @@ import shutil
 import subprocess  # nosec B404
 import sys
 import tempfile
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,9 +73,14 @@ class ExecuteOutcome:
     stdout: str = ""
     stderr: str = ""
     result: str | None = None
+    result_type: str | None = None
+    result_truncated: bool = False
+    result_json: str | None = None
     truncated: bool = False
     capture_complete: bool = True
     fresh_kernel: bool = False
+    kernel_id: str | None = None
+    workdir: str | None = None
     error_code: str | None = None
     error_message: str | None = None
     error_type: str | None = None
@@ -105,6 +111,7 @@ class Kernel:
         self.session_id = session_id
         self._config = config
         self.workdir: Path | None = config.workdir if config.opencode is None else None
+        self.kernel_id: str = uuid.uuid4().hex[:8]
         self._on_dead = on_dead
         self._dead_reported = False
         self._loop = asyncio.get_running_loop()
@@ -480,6 +487,9 @@ class Kernel:
                     stdout=outcome.stdout,
                     stderr=outcome.stderr,
                     result=outcome.result,
+                    result_type=outcome.result_type,
+                    result_truncated=outcome.result_truncated,
+                    result_json=outcome.result_json,
                     truncated=outcome.truncated,
                     capture_complete=outcome.capture_complete,
                     fresh_kernel=fresh,
@@ -489,6 +499,9 @@ class Kernel:
                 ok=False,
                 stdout=outcome.stdout,
                 stderr=outcome.stderr,
+                result_type=outcome.result_type,
+                result_truncated=outcome.result_truncated,
+                result_json=outcome.result_json,
                 truncated=outcome.truncated,
                 capture_complete=outcome.capture_complete,
                 fresh_kernel=fresh,

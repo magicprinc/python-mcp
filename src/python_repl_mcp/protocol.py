@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 MAX_FRAME_BYTES: Final = 2 * 1024 * 1024
 MAX_CODE_CHARS: Final = 200_000
 MAX_RESULT_CHARS: Final = 8_192
+MAX_RESULT_JSON_CHARS: Final = 32_768
 MAX_MESSAGE_CHARS: Final = 2_048
 MAX_TRACEBACK_CHARS: Final = 8_192
 MAX_ERROR_TYPE_CHARS: Final = 128
@@ -97,13 +98,16 @@ class Reply(_Frame):
     id: int = Field(ge=0)
     ok: bool
     result: str | None = Field(default=None, max_length=MAX_RESULT_CHARS)
+    result_type: str | None = Field(default=None, max_length=MAX_ERROR_TYPE_CHARS)
+    result_truncated: bool = False
+    result_json: str | None = Field(default=None, max_length=MAX_RESULT_JSON_CHARS)
     stdout: str = Field(default="", max_length=MAX_CAPTURE_CHARS)
     stderr: str = Field(default="", max_length=MAX_CAPTURE_CHARS)
     truncated: bool = False
     capture_complete: bool = True
     error: WorkerError | None = None
 
-    @field_validator("result", "stdout", "stderr")
+    @field_validator("result", "result_type", "result_json", "stdout", "stderr")
     @classmethod
     def _text(cls, value: str | None) -> str | None:
         return None if value is None else _require_utf8(value)

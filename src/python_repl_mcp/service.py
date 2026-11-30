@@ -206,7 +206,11 @@ class ReplService:
                 self._retire_in_background(slot, kernel)
                 raise
             self._reap(slot, kernel)
-            return outcome
+            return replace(
+                outcome,
+                kernel_id=kernel.kernel_id,
+                workdir=str(kernel.workdir) if kernel.workdir is not None else None,
+            )
 
     async def run_file(
         self,

@@ -13,12 +13,12 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from python_repl_mcp import worker
-from python_repl_mcp.worker import _Namespace, _run_cell, _safe_repr
+from python_repl_mcp.worker import _Namespace, _run_cell, _safe_repr_meta
 
 
 def run(code: str, namespace: dict[str, object] | None = None) -> tuple[str | None, object, dict[str, object]]:
     ns = _Namespace({} if namespace is None else namespace)
-    result, error = _run_cell(code, ns)
+    result, error, _type, _truncated, _json = _run_cell(code, ns)
     return result, error, ns
 
 
@@ -31,7 +31,7 @@ def test_integer_expressions_match_python_oracle(left: int, right: int) -> None:
     code = f"({left!r}) + ({right!r})"
     result, error, _ = run(code)
     assert error is None
-    assert result == _safe_repr(eval(code))
+    assert result == _safe_repr_meta(eval(code))[0]
 
 
 @given(st.text(alphabet=st.characters(blacklist_categories=("Cs",)), max_size=40))
@@ -40,7 +40,7 @@ def test_string_values_match_python_oracle(value: str) -> None:
     code = f"({value!r},)[0]"
     result, error, _ = run(code)
     assert error is None
-    assert result == _safe_repr(value)
+    assert result == _safe_repr_meta(value)[0]
 
 
 def test_assignment_to_the_generated_binding_is_preserved() -> None:
@@ -271,3 +271,28 @@ def test_restore_repairs_both_tables_after_a_flush_failure(tmp_path: Path, monke
         for descriptor in (saved_fd[1], saved_fd[2], out, err, devnull):
             with contextlib.suppress(OSError):
                 os.close(descriptor)
+
+
+def test_result_metadata_distinguishes_json_type_and_display_none() -> None:
+    ns = _Namespace({})
+    result, error, result_type, truncated, result_json = _run_cell('{"a": 1}', ns)
+    assert error is None
+    assert result == "{'a': 1}" and result_type == "dict"
+    assert truncated is False and result_json == '{"a": 1}'
+
+    _, _, object_type, _, object_json = _run_cell("object()", ns)
+    assert object_type == "object" and object_json is None
+
+    none_result, _, none_type, _, none_json = _run_cell("None", ns)
+    assert none_result is None and none_type == "NoneType" and none_json == "null"
+
+    doc_result, _, doc_type, _, doc_json = _run_cell('"""documentation"""', ns)
+    assert doc_result is None and doc_type is None and doc_json is None
+
+
+def test_result_truncation_is_reported() -> None:
+    ns = _Namespace({})
+    result, error, result_type, truncated, _ = _run_cell("'x' * 20_000", ns)
+    assert error is None and result is not None
+    assert len(result) == 8_192 and truncated is True and result_type == "str"
+    assert _safe_repr_meta(eval("'x' * 20_000")) == (result, True)

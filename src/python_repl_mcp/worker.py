@@ -14,6 +14,7 @@ import builtins
 import contextlib
 import ctypes
 import getpass
+import json
 import msvcrt
 import os
 import sys
@@ -29,6 +30,7 @@ from python_repl_mcp.protocol import (
     MAX_ERROR_TYPE_CHARS,
     MAX_MESSAGE_CHARS,
     MAX_RESULT_CHARS,
+    MAX_RESULT_JSON_CHARS,
     MAX_TRACEBACK_CHARS,
     FrameReader,
     ProtocolError,
@@ -111,11 +113,22 @@ def _exception_name(exc_type: type[BaseException]) -> str:
     return _cap(name, MAX_ERROR_TYPE_CHARS) if isinstance(name, str) else "Exception"
 
 
-def _safe_repr(value: object) -> str:
+def _safe_repr_meta(value: object) -> tuple[str, bool]:
     try:
-        return _cap(repr(value), MAX_RESULT_CHARS)
+        text = _sanitize(repr(value))
     except BaseException:  # a failing repr must not crash the worker
-        return _cap(f"<unrepresentable {_safe_type_name(value)}>", MAX_RESULT_CHARS)
+        return _cap(f"<unrepresentable {_safe_type_name(value)}>", MAX_RESULT_CHARS), False
+    truncated = len(text) > MAX_RESULT_CHARS
+    return text[:MAX_RESULT_CHARS], truncated
+
+
+def _json_value(value: object) -> str | None:
+    """JSON text for a JSON-serialisable display value, or None."""
+    try:
+        encoded = json.dumps(value, ensure_ascii=True, allow_nan=False)
+    except BaseException:
+        return None
+    return encoded if len(encoded) <= MAX_RESULT_JSON_CHARS else None
 
 
 def _attribute(exc: BaseException, name: str) -> object:
@@ -269,11 +282,11 @@ def _run_cell(
     filename: str = _FILENAME,
     argv: list[str] | None = None,
     file_mode: bool = False,
-) -> tuple[str | None, WorkerError | None]:
+) -> tuple[str | None, WorkerError | None, str | None, bool, str | None]:
     try:
         compiled, capture = _compile_cell(code, namespace, filename, file_mode=file_mode)
     except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
-        return None, _format_error(type(exc), exc, None)
+        return None, _format_error(type(exc), exc, None), None, False, None
 
     saved_file = namespace.get("__file__", _MISSING)
     saved_name = namespace.get("__name__", _MISSING)
@@ -298,11 +311,17 @@ def _run_cell(
                 "as an argument or literal. For secrets use an approved local mechanism."
             )
         message = _cap(f"{exc.kind}() requested {prompt!r}; this server has no TTY. {guidance}", MAX_MESSAGE_CHARS)
-        return None, WorkerError(type="InputRequired", message=message)
+        return None, WorkerError(type="InputRequired", message=message), None, False, None
     except BaseException as exc:
         # Drop this helper's own frame so the report starts at the cell/file.
         traceback_obj = exc.__traceback__
-        return None, _format_error(type(exc), exc, None if traceback_obj is None else traceback_obj.tb_next)
+        return (
+            None,
+            _format_error(type(exc), exc, None if traceback_obj is None else traceback_obj.tb_next),
+            None,
+            False,
+            None,
+        )
     finally:
         namespace.end_capture()
         if file_mode:
@@ -316,11 +335,13 @@ def _run_cell(
             else:
                 namespace["__name__"] = saved_name
     if capture is None or not capture:
-        return None, None
+        return None, None, None, False, None
     value = capture[0]
     if value is None:
-        return None, None
-    return _safe_repr(value), None
+        # A displayed None is not the same as a cell with no display value.
+        return None, None, "NoneType", False, "null"
+    text, truncated = _safe_repr_meta(value)
+    return text, None, _safe_type_name(value), truncated, _json_value(value)
 
 
 def _flush_streams() -> bool:
@@ -410,7 +431,7 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
             raise _WorkerFatal("capture redirection failed") from exc
         flushed = True
         try:
-            result, error = _run_cell(
+            result, error, result_type, result_truncated, result_json = _run_cell(
                 request.code,
                 namespace,
                 filename=request.filename,
@@ -436,6 +457,9 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
             id=request.id,
             ok=False,
             result=None,
+            result_type=None,
+            result_truncated=False,
+            result_json=None,
             stdout=stdout,
             stderr=stderr,
             truncated=truncated,
@@ -446,6 +470,9 @@ def _execute(request: Request, namespace: _Namespace, devnull: int) -> Reply:
         id=request.id,
         ok=True,
         result=result,
+        result_type=result_type,
+        result_truncated=result_truncated,
+        result_json=result_json,
         stdout=stdout,
         stderr=stderr,
         truncated=truncated,

@@ -7,9 +7,10 @@ Standalone connections can fall back to a configured or per-process key.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
-from typing import Annotated, Final, cast
+from typing import Annotated, Any, Final, cast
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent
@@ -53,9 +54,14 @@ class ResultModel(BaseModel):
     stdout: str = ""
     stderr: str = ""
     result: str | None = None
+    result_type: str | None = None
+    result_truncated: bool = False
+    result_json: Any | None = None
     truncated: bool = False
     capture_complete: bool = True
     fresh_kernel: bool = False
+    kernel_id: str | None = None
+    workdir: str | None = None
     error: ErrorInfo | None = None
 
 
@@ -110,8 +116,16 @@ def _render(model: ResultModel) -> str:
         parts.append(f"stderr:\n{model.stderr}")
     if model.result is not None:
         parts.append(f"result: {model.result}")
+    if model.result_type is not None:
+        parts.append(f"result_type: {model.result_type}")
+    if model.result_truncated:
+        parts.append("[result truncated]")
     if model.file is not None:
         parts.append(f"file: {model.file}")
+        if model.workdir is not None:
+            parts.append(f"workdir: {model.workdir}")
+    if model.kernel_id is not None:
+        parts.append(f"kernel: {model.kernel_id}")
     if model.truncated:
         parts.append("[output truncated]")
     if not model.capture_complete:
@@ -146,6 +160,12 @@ def _execution_result(outcome: ExecuteOutcome) -> CallToolResult:
             offset=outcome.error_offset,
             context=outcome.error_context,
         )
+    result_json = None
+    if outcome.result_json is not None:
+        try:
+            result_json = json.loads(outcome.result_json)
+        except ValueError:
+            result_json = None
     return _result(
         ResultModel(
             ok=outcome.ok,
@@ -153,9 +173,14 @@ def _execution_result(outcome: ExecuteOutcome) -> CallToolResult:
             stdout=outcome.stdout,
             stderr=outcome.stderr,
             result=outcome.result,
+            result_type=outcome.result_type,
+            result_truncated=outcome.result_truncated,
+            result_json=result_json,
             truncated=outcome.truncated,
             capture_complete=outcome.capture_complete,
             fresh_kernel=outcome.fresh_kernel,
+            kernel_id=outcome.kernel_id,
+            workdir=outcome.workdir,
             error=error,
         ),
         is_error=False,
