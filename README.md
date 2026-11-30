@@ -100,12 +100,24 @@ entry in `{"config": ...}`.
 }
 ```
 
-Use the actual loopback address of the owning service and the absolute path to
-its native CLI executable. The dispatcher must inherit the service's
-`OPENCODE_PASSWORD` from the launch environment. It is excluded from the
-worker environment. Keep `disabled: true` and connect the registered entry
-when the project needs Python: `POST /api/experimental/mcp/python-repl/connect`
-for that location. This avoids starting the dispatcher at project open.
+Use `"auto"` for the desktop background service: the native CLI discovers the
+running service, so the dispatcher does not depend on an ephemeral port after a
+restart. For an explicit endpoint, use the actual loopback address of the
+owning service; that mode requires the dispatcher to inherit the service's
+`OPENCODE_PASSWORD`. In both modes the credential is excluded from the worker
+environment. Keep `disabled: true` and connect the registered entry when the
+project needs Python: `POST /api/experimental/mcp/python-repl/connect` for that
+location. This avoids starting the dispatcher at project open.
+
+```json
+{
+  "environment": {
+    "PYTHONNOUSERSITE": "1",
+    "PYTHON_REPL_MCP_OPENCODE_SERVER": "auto",
+    "PYTHON_REPL_MCP_OPENCODE_CLI": "C:/path/to/native/opencode.exe"
+  }
+}
+```
 
 In pooled mode each request needs OpenCode's chat metadata. The first
 execution (or explicit reset) binds the worker to the chat directory returned

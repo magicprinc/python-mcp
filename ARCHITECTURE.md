@@ -94,6 +94,13 @@ preflight read; `_helper.py` owns the shared one-shot process mechanism used by
 that read and the OpenCode directory lookup. Keep Windows handle code in a small
 `_winjob.py` and gated bootstrap in `launcher.py`. No generic process framework.
 
+Pooled deployment may serve several OpenCode locations from one dispatcher.
+The host supplies the chat ID in request metadata; the dispatcher resolves that
+chat's directory through the native CLI. `PYTHON_REPL_MCP_OPENCODE_SERVER=auto`
+uses the CLI's background-service discovery, while an explicit loopback endpoint
+requires the host credential. Every chat still owns one worker and `repl_stop`
+is chat-scoped.
+
 - All ownership and admission changes run on one asyncio event loop. Reserve
   the service-owned slot **before** creating a job, temp directory, or starter.
   Every resource is attached to that owner at acquisition; a request only

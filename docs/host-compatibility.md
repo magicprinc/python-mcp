@@ -4,9 +4,9 @@ Test the actual installed host on Windows. Use two disposable chats and an isola
 
 ## Use the same candidate
 
-- Source: local commit `b4d4d21`.
-- Wheel: `D:\REPO\github\python-mcp\target\0.2.0\python_repl_mcp-0.2.0-py3-none-any.whl`.
-- SHA-256: `7c26574ead54b56fbb5d239a623c2035d1f8dfe1efb423e37ce4b9f11af32d0e`.
+- Source: local commit `eaf77d1`.
+- Wheel: `D:\REPO\github\python-mcp\target\0.2.1\python_repl_mcp-0.2.1-py3-none-any.whl`.
+- SHA-256: `66ef6cdd71789cce90ae2dc648f816f6071f9706ab17ae08e219c309f88066dd`.
 
 Verify the wheel's hash before running. This candidate supersedes `0.1.7` and is already installed in a disposable environment on this machine:
 
@@ -29,7 +29,7 @@ Use an invocation-local `--patch` in an isolated `DSH_HOME`. Replace the example
       config:
         serverName: python-repl
         transport: stdio
-        command: 'C:/TMP/opencode/python-repl-mcp-host-probes/audit_020/.venv/Scripts/python.exe'
+        command: 'C:/TMP/opencode/python-repl-mcp-host-probes/audit_021/.venv/Scripts/python.exe'
         args: ['-P', '-m', 'python_repl_mcp.server']
         env:
           PYTHONNOUSERSITE: '1'
@@ -44,7 +44,7 @@ Start an approved isolated DSH profile that supports continuing the same chat. I
 Command Code `1.93.5` has a candidate local-scope setup; native same-wheel acceptance is still pending (the owner defers it). A 2026-11-30 attempt exposed the live `python-repl` entry (`mcp__python-repl__*`), which ran `python_repl_mcp 0.1.4`, so it was rejected and is not a pass. Before counting a run, confirm the transcript's tool prefix belongs to the scratch entry and the REPL reports version `0.1.10` from the scratch venv. Do not reinstall into a live config. Create an empty scratch directory and run from there:
 
 ```text
-command-code mcp add python-repl-019 -t stdio -s local -e PYTHONNOUSERSITE=1 -- C:/TMP/opencode/python-repl-mcp-host-probes/audit_020/.venv/Scripts/python.exe -P -m python_repl_mcp.server
+command-code mcp add python-repl-019 -t stdio -s local -e PYTHONNOUSERSITE=1 -- C:/TMP/opencode/python-repl-mcp-host-probes/audit_021/.venv/Scripts/python.exe -P -m python_repl_mcp.server
 command-code -p --no-session --skip-onboarding --trust --tools-all --max-turns 8 --output-format json "Use python-repl-019 repl_execute with code 'seed = 41', then 'seed + 1'"
 ```
 

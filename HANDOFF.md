@@ -1,4 +1,4 @@
-# Agent handoff — python-repl-mcp 0.2.0
+# Agent handoff — python-repl-mcp 0.2.1
 
 Repository: <https://github.com/magicprinc/python-mcp>
 Previous published version: `v0.1.4`
@@ -26,14 +26,14 @@ venv and install the candidate wheel:
 ```powershell
 uv venv --python 3.14 .venv
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
-uv pip install --python $python D:\REPO\github\python-mcp\target\0.2.0\python_repl_mcp-0.2.0-py3-none-any.whl
+uv pip install --python $python D:\REPO\github\python-mcp\target\0.2.1\python_repl_mcp-0.2.1-py3-none-any.whl
 & $python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
 Install into the interpreter that launches the server. Installing into a
 shared venv or changing a live host's wiring is a separate rollout step.
 
-Expected version: `0.2.0` (SHA-256 `7c26574ead54b56fbb5d239a623c2035d1f8dfe1efb423e37ce4b9f11af32d0e`).
+Expected version: `0.2.1` (SHA-256 `66ef6cdd71789cce90ae2dc648f816f6071f9706ab17ae08e219c309f88066dd`).
 
 Requirements: Windows 10/11, CPython 3.14.x, `uv`, `mcp==2.3.0`,
 `pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its
@@ -123,6 +123,31 @@ process-wide environment key is set.
 | `repl_run_file(file_path, args=[], timeout_seconds=30)` | Run a `.py` file in the same namespace with `__file__`/`sys.argv`; bounded by the 2 MiB frame budget. |
 | `repl_reset()` | Replace the chat's interpreter with a clean one. |
 | `repl_stop()` | End the chat's interpreter without replacement. |
+
+## Live OpenCode deployment (pooled)
+
+The verified desktop setup uses one dispatcher for every connected location:
+
+- dispatcher venv: `C:/Z/pyrepl-dispatcher/.venv` with `python-repl-mcp 0.2.1`;
+- entry: `pool: true`, `disabled: true`, `cwd: C:/Z/pyrepl-dispatcher`;
+- `PYTHON_REPL_MCP_OPENCODE_SERVER=auto` and the absolute native
+  `opencode-cli.exe` path;
+- the entry is connected per location; workers start only on first use.
+
+The live user entry was updated after backing up
+`~/.config/opencode/opencode.json`. To connect or inspect a location with the
+native CLI:
+
+```text
+opencode-cli api experimental.mcp.connect --param server=python-repl --param "location[directory]=<project>"
+opencode-cli api mcp.list --param "location[directory]=<project>"
+opencode-cli api experimental.mcp.disconnect --param server=python-repl --param "location[directory]=<project>"
+```
+
+One dispatcher was observed serving two locations; it survived `repl_stop`,
+which removed only the chat's worker. Use `auto` for the desktop background
+service; an explicit loopback endpoint requires `OPENCODE_PASSWORD` in the
+dispatcher launch environment.
 
 ### Result metadata
 
