@@ -62,9 +62,14 @@ distinguish chats using the same process.
 Use `Annotated[CallToolResult, ResultModel]` with validated structured JSON plus
 matching text content. `repl_run_file` never starts a worker for a missing,
 non-UTF-8 or oversized file: those are `FileError` tool errors. Keep `ok`, a compact error `{code, message}` and, for
-execution, `stdout`, `stderr`, optional `result`, `truncated`, `capture_complete`
-and `fresh_kernel`; `repl_run_file` also reports the resolved `file`. `fresh_kernel` describes this call; it needs no history or
-tombstones. Include capped cell traceback/location when useful. SDK input errors
+execution, `stdout`, `stderr`, optional `result`, `result_type`,
+`result_json`, `result_truncated`, `truncated`, `capture_complete`, `kernel_id`,
+`workdir` and `fresh_kernel`; `repl_run_file` also reports the resolved `file`.
+`result` is a bounded repr; `result_type` names its type; `result_json` is the
+parsed JSON value when serialisable (the private frame carries JSON text); and
+`result_truncated` marks a capped repr. `kernel_id` is the worker instance and
+`workdir` the bound chat directory. `fresh_kernel` describes this call; it needs
+no history or tombstones. Include capped cell traceback/location when useful. SDK input errors
 are tool errors; missing identity, invalid bounds, startup failure, busy
 lifecycle, capacity and failed cleanup are `isError=true`. A cell exception,
 timeout, stopped/reset active cell, lost worker, or bad reply after readiness is

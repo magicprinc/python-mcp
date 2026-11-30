@@ -124,6 +124,11 @@ pooled lookups are refused until the MCP server restarts; running chats and
 - `input()` and `getpass()` return a structured `InputRequired` report. Ask in
   chat only for non-secret input. Use an approved local mechanism for secrets;
   do not put them in chat, Python cells or tool arguments.
+- `repl_execute` returns the final expression's `result` as a bounded repr.
+  `result_type` names the value's type, `result_json` carries the parsed JSON
+  value when the result is JSON-serialisable, and `result_truncated` marks a
+  capped repr. `kernel_id` identifies the worker; `workdir` is the chat's bound
+  directory. These fields are optional and appear only when meaningful.
 - `repl_run_file` resolves relative paths against the worker's bound workdir and
   restores the previous `__file__`/`sys.argv` after the script. File and argument
   size are checked before a worker starts, with a private frame cap of 2 MiB

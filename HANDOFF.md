@@ -1,4 +1,4 @@
-# Agent handoff — python-repl-mcp 0.1.11
+# Agent handoff — python-repl-mcp 0.2.0
 
 Repository: <https://github.com/magicprinc/python-mcp>
 Previous published version: `v0.1.4`
@@ -26,14 +26,14 @@ venv and install the candidate wheel:
 ```powershell
 uv venv --python 3.14 .venv
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
-uv pip install --python $python D:\REPO\github\python-mcp\target\0.1.11\python_repl_mcp-0.1.11-py3-none-any.whl
+uv pip install --python $python D:\REPO\github\python-mcp\target\0.2.0\python_repl_mcp-0.2.0-py3-none-any.whl
 & $python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
 ```
 
 Install into the interpreter that launches the server. Installing into a
 shared venv or changing a live host's wiring is a separate rollout step.
 
-Expected version: `0.1.11` (SHA-256 `194eabea3af42b170becb19ae38275f172c58580621d5e1cbae843d06be6f7b1`).
+Expected version: `0.2.0` (SHA-256 `7c26574ead54b56fbb5d239a623c2035d1f8dfe1efb423e37ce4b9f11af32d0e`).
 
 Requirements: Windows 10/11, CPython 3.14.x, `uv`, `mcp==2.3.0`,
 `pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its
@@ -123,6 +123,14 @@ process-wide environment key is set.
 | `repl_run_file(file_path, args=[], timeout_seconds=30)` | Run a `.py` file in the same namespace with `__file__`/`sys.argv`; bounded by the 2 MiB frame budget. |
 | `repl_reset()` | Replace the chat's interpreter with a clean one. |
 | `repl_stop()` | End the chat's interpreter without replacement. |
+
+### Result metadata
+
+Successful execution results include optional `result_type`, `result_json`
+(the parsed JSON value in structured content), `result_truncated`, `kernel_id`
+and `workdir`. Use `result_json` for JSON-safe values; `result` remains the
+bounded repr for compatibility. A displayed `None` has `result_type: NoneType`
+and `result_json: null`; a docstring or statement has neither.
 
 ## First smoke test
 
@@ -221,6 +229,10 @@ s.execute("SELECT x + 1 FROM t").fetchone()[0]   # 42
   or crash is the deferred-cleanup path: the path is retried once by the next
   `repl_stop()` or normal shutdown, then logged and dropped. It is not a worker
   or slot leak.
+- Many `python_repl_mcp.server` processes: each standalone MCP connection owns
+  one server. Use the pooled entry (`pool: true`, identical config and
+  `cwd`) and explicit Connect to share one dispatcher; restart OpenCode after
+  changing entries to release old servers. Idle servers do not start workers.
 - Server diagnostics go to stderr; stdout is reserved for MCP JSON-RPC.
 
 ## Compatibility and rollback
