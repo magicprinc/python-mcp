@@ -16,7 +16,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -90,7 +90,8 @@ class ReplService:
         # File-read owners are cancelled at shutdown; lookups and lifecycle
         # owners are joined through their own bounded deadlines.
         self._file_readers: set[asyncio.Task[object]] = set()
-        self._shutdown_join: asyncio.Future[object] | None = None
+        self._lookup_abandons: set[asyncio.Event] = set()
+        self._shutdown_task: asyncio.Task[None] | None = None
         self._directory_lookups = asyncio.Semaphore(config.max_sessions)
         self._file_reads = asyncio.Semaphore(config.max_sessions)
         # A helper that may still be running must not be followed by another one.
@@ -417,31 +418,42 @@ class ReplService:
     # -- shutdown ----------------------------------------------------------
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        task = self._shutdown_task
+        if task is None:
+            self._closed = True
+            # No lookup may start another helper stage after shutdown began.
+            for abandoned in self._lookup_abandons:
+                abandoned.set()
+            task = asyncio.get_running_loop().create_task(self._do_close())
+            self._shutdown_task = task
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # A leaving waiter never cancels the single shutdown owner; it
+                # still confirms bounded native exits before the loop unwinds.
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+        await task
+
+    async def _do_close(self) -> None:
+        """The single shutdown owner: terminate, join and sweep every resource."""
         slots = list(self._slots.values())
         # Capture the paths pending at admission; one attempt each, then drop.
         known = self._claim_retained_spools()
-        # Every owned tree starts terminating before the lifespan's first await.
+        # Every owned tree starts terminating before the owner's first await.
         for slot in slots:
             slot.kernel.request_close()
         # Helpers are owned but terminable; cancel them so shutdown does not
         # wait for a filesystem deadline. Their cleanup confirms or reports exit.
-        helpers = [task for task in self._file_readers if not task.done()]
-        for task in helpers:
-            task.cancel()
+        for helper in [task for task in self._file_readers if not task.done()]:
+            helper.cancel()
         try:
             pending = [task for task in self._tasks if not task.done()]
             if pending:
-                join = asyncio.ensure_future(asyncio.gather(*pending, return_exceptions=True))
-                self._shutdown_join = cast("asyncio.Future[object]", join)
-                try:
-                    await asyncio.shield(join)
-                except asyncio.CancelledError:
-                    # A cancelled shutdown waiter must not cancel the owners'
-                    # exit confirmation; `_shutdown_join` keeps them joinable.
-                    raise
+                await asyncio.gather(*pending, return_exceptions=True)
         finally:
             # Cancellation of the lifespan must not leave a ready worker's
             # Job Object or transport open.
@@ -573,6 +585,8 @@ class ReplService:
         except TimeoutError as exc:
             raise SessionDirectoryUnavailable("the chat-directory lookup did not start in time") from exc
         lookup = loop.create_task(self._lookup(opencode, session_id, deadline, abandoned))
+        self._lookup_abandons.add(abandoned)
+        lookup.add_done_callback(lambda _: self._lookup_abandons.discard(abandoned))
         self._track(lookup)
         # Ownership transferred: a leaving caller stops waiting, not the cleanup.
         try:

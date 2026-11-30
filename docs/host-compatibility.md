@@ -5,13 +5,13 @@ Test the actual installed host on Windows. Use two disposable chats and an isola
 ## Use the same candidate
 
 - Source: local commit `09e643e`.
-- Wheel: `D:\REPO\github\python-mcp\target\0.1.8\python_repl_mcp-0.1.8-py3-none-any.whl`.
+- Wheel: `D:\REPO\github\python-mcp\target\0.1.9\python_repl_mcp-0.1.9-py3-none-any.whl`.
 - SHA-256: `b93929f246d71e3ad563b2e18c439356017814ab82aaad297a63482fae63c2c1`.
 
 Verify the wheel's hash before running. This candidate supersedes `0.1.7` and is already installed in a disposable environment on this machine:
 
 ```text
-C:\TMP\opencode\python-repl-mcp-host-probesudit_118\.venv\Scripts\python.exe
+C:\TMP\opencode\python-repl-mcp-host-probesudit_119\.venv\Scripts\python.exe
 ```
 
 If necessary, create a fresh venv with `uv venv --python C:\Z\python\python.exe <test-venv>` and install this exact wheel using `uv pip install --python <test-venv>\Scripts\python.exe <wheel>`; do not reinstall into a shared venv. Use `-P -m python_repl_mcp.server`, set `PYTHONNOUSERSITE=1`, and run cells in a new scratch directory via `PYTHON_REPL_MCP_WORKDIR`.
@@ -29,7 +29,7 @@ Use an invocation-local `--patch` in an isolated `DSH_HOME`. Replace the example
       config:
         serverName: python-repl
         transport: stdio
-        command: 'C:/TMP/opencode/python-repl-mcp-host-probes/audit_118/.venv/Scripts/python.exe'
+        command: 'C:/TMP/opencode/python-repl-mcp-host-probes/audit_119/.venv/Scripts/python.exe'
         args: ['-P', '-m', 'python_repl_mcp.server']
         env:
           PYTHONNOUSERSITE: '1'
@@ -44,7 +44,7 @@ Start an approved isolated DSH profile that supports continuing the same chat. I
 Command Code `1.93.5` already passed natively on this wheel with a disposable local entry and the signed-in profile; do not reinstall into a live config. To repeat it, create an empty scratch directory and run from there:
 
 ```text
-command-code mcp add python-repl-018 -t stdio -s local -e PYTHONNOUSERSITE=1 -- C:/TMP/opencode/python-repl-mcp-host-probes/audit_118/.venv/Scripts/python.exe -P -m python_repl_mcp.server
+command-code mcp add python-repl-018 -t stdio -s local -e PYTHONNOUSERSITE=1 -- C:/TMP/opencode/python-repl-mcp-host-probes/audit_119/.venv/Scripts/python.exe -P -m python_repl_mcp.server
 command-code -p --no-session --skip-onboarding --trust --tools-all --max-turns 8 --output-format json "Use python-repl-018 repl_execute with code 'seed = 41', then 'seed + 1'"
 ```
 

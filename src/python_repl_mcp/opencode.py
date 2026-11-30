@@ -96,7 +96,7 @@ class OpenCode:
             if abandoned is not None and abandoned.is_set():
                 raise LookupFailed("the caller left before the directory check")
             path = _directory(reply, session_id)
-            if path is not None and await self._is_directory(path, dispatcher_workdir, deadline):
+            if path is not None and await self._is_directory(path, dispatcher_workdir, deadline, before_publish):
                 return path
         except ExitUnconfirmed:
             raise
@@ -131,7 +131,13 @@ class OpenCode:
             raise LookupFailed("OpenCode session lookup failed")
         return output
 
-    async def _is_directory(self, path: Path, dispatcher_workdir: Path, deadline: float) -> bool:
+    async def _is_directory(
+        self,
+        path: Path,
+        dispatcher_workdir: Path,
+        deadline: float,
+        before_publish: BeforePublish | None = None,
+    ) -> bool:
         # The check runs in its own process so a stalled filesystem cannot hold
         # the dispatcher open; its cwd never depends on the directory it checks.
         status, _ = await self._run(
@@ -139,6 +145,7 @@ class OpenCode:
             cwd=dispatcher_workdir,
             env=_checker_environment(),
             deadline=deadline,
+            before_publish=before_publish,
         )
         return status == 0
 

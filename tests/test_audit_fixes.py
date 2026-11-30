@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 
 from conftest import wait_dead, wait_until
-from python_repl_mcp import opencode
 from python_repl_mcp._helper import base_environment
 from python_repl_mcp.config import Config, Hooks
 from python_repl_mcp.errors import (
@@ -507,35 +506,39 @@ def test_helper_environment_excludes_host_credentials(monkeypatch: pytest.Monkey
 
 
 async def test_lookup_caller_deadline_bounds_a_stalled_checker(workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pid_file = workdir / "checker.pid"
+    entered, release = asyncio.Event(), asyncio.Event()
+    pids: list[int] = []
 
     async def reply(_host: OpenCode, chat: str, _dispatcher: Path, _deadline: float, **_kwargs: object) -> bytes:
         return json.dumps({"data": {"id": chat, "location": {"directory": str(workdir)}}}).encode()
 
+    async def before_publish(pid: int) -> None:
+        pids.append(pid)
+        entered.set()
+        await release.wait()
+
     monkeypatch.setenv("OPENCODE_PASSWORD", "synthetic")
     monkeypatch.setattr(OpenCode, "_session_reply", reply)
-    monkeypatch.setattr(
-        opencode,
-        "_CHECK_CODE",
-        f"import os, sys, time\n"
-        f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(os.getpid()))\n"
-        "time.sleep(60)\n",
-    )
     service = start_service(
         workdir,
         max_sessions=1,
         opencode=OpenCode("http://127.0.0.1:1", Path("C:/synthetic/opencode.exe")),
         handshake_timeout=0.5,
+        hooks=Hooks(before_helper_publish=before_publish),
     )
     try:
         started = time.monotonic()
         with pytest.raises(SessionDirectoryUnavailable):
-            await service.execute("a", "1", 10)
+            await asyncio.wait_for(service.execute("a", "1", 10), 3)
         assert time.monotonic() - started < 3, "the tool waiter must not outlive its deadline"
-        await wait_until(lambda: not service._tasks, message="the lookup owner to finish")
-        await wait_until(pid_file.exists, message="the stalled checker to write its pid")
-        await wait_dead(int(pid_file.read_text(encoding="utf-8")))
+        assert entered.is_set(), "the checker was published"
+        assert not release.is_set(), "the error must arrive while publication is still gated"
+        assert service.session_count == 0
+        release.set()
+        await wait_until(lambda: not service._tasks, message="the late checker owner to finish")
+        await wait_dead(pids[0])
     finally:
+        release.set()
         await service.close()
 
 
@@ -601,26 +604,36 @@ async def test_cancelled_shutdown_waiter_keeps_helper_confirmation(workdir: Path
         hooks=Hooks(before_helper_publish=before_publish, before_helper_exit=before_exit),
     )
     pending = None
+    closing = concurrent = None
     try:
         pending = asyncio.create_task(service.run_file("a", "probe.py", [], 10))
         await asyncio.wait_for(published.wait(), 10)
         closing = asyncio.create_task(service.close())
         await asyncio.wait_for(exiting.wait(), 10)
         closing.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await closing
+        await asyncio.sleep(0.05)
+        assert not closing.done(), "a cancelled lifespan must wait for bounded exit confirmation"
+        closing.cancel()
+        await asyncio.sleep(0.05)
+        assert not closing.done(), "a second cancellation must not skip confirmation"
+        concurrent = asyncio.create_task(service.close())
+        await asyncio.sleep(0.05)
+        assert not concurrent.done(), "a concurrent close must join the same shutdown owner"
         assert service._file_readers, "the helper owner must still confirm its exit"
         allow_exit.set()
         allow_publish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(closing, 10)
+        await asyncio.wait_for(concurrent, 10)
         await wait_until(lambda: not service._file_readers, message="the helper to confirm exit")
     finally:
         allow_exit.set()
         allow_publish.set()
-        if pending is not None and not pending.done():
-            pending.cancel()
-        if pending is not None:
-            with contextlib.suppress(BaseException):
-                await pending
+        for task in (pending, closing, concurrent):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
 
 
 async def test_file_helper_does_not_depend_on_the_chat_directory(workdir: Path, tmp_path: Path) -> None:
@@ -716,3 +729,48 @@ async def test_failed_stop_drain_still_consumes_the_pending_spool_once(
         if spool is not None:
             shutil.rmtree(spool, ignore_errors=True)
         await service.close()
+
+
+async def test_shutdown_prevents_a_reset_lookup_from_starting_the_checker(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    checks: list[Path] = []
+
+    async def reply(_host: OpenCode, chat: str, _dispatcher: Path, _deadline: float, **_kwargs: object) -> bytes:
+        entered.set()
+        await release.wait()
+        return json.dumps({"data": {"id": chat, "location": {"directory": str(workdir)}}}).encode()
+
+    async def is_directory(_host: OpenCode, path: Path, _dispatcher: Path, _deadline: float) -> bool:
+        checks.append(path)
+        return True
+
+    monkeypatch.setenv("OPENCODE_PASSWORD", "synthetic")
+    monkeypatch.setattr(OpenCode, "_session_reply", reply)
+    monkeypatch.setattr(OpenCode, "_is_directory", is_directory)
+    service = start_service(
+        workdir,
+        max_sessions=1,
+        opencode=OpenCode("http://127.0.0.1:1", Path("C:/synthetic/opencode.exe")),
+        handshake_timeout=10,
+    )
+    reset = closing = None
+    try:
+        reset = asyncio.create_task(service.reset("a"))
+        await asyncio.wait_for(entered.wait(), 10)
+        closing = asyncio.create_task(service.close())
+        await wait_until(lambda: service.closed, message="shutdown admission")
+        release.set()
+        with pytest.raises(SessionDirectoryUnavailable):
+            await asyncio.wait_for(reset, 10)
+        await asyncio.wait_for(closing, 10)
+        assert checks == [], "shutdown must not start the directory checker"
+        assert service.session_count == 0
+    finally:
+        release.set()
+        for task in (reset, closing):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task

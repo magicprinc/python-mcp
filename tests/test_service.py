@@ -1569,10 +1569,11 @@ async def test_cancelled_shutdown_releases_a_ready_worker(workdir: Path) -> None
         await asyncio.sleep(0.05)
         assert not close_task.done(), "shutdown must still be joining the unpublished spawn"
         close_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await close_task
-
+        await asyncio.sleep(0.05)
+        assert not close_task.done(), "a cancelled waiter must keep joining the gated spawn"
         gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(close_task, 10)
         with contextlib.suppress(BaseException):
             await execute_a
 
