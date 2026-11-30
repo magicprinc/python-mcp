@@ -128,10 +128,11 @@ process-wide environment key is set.
 
 The verified desktop setup uses one dispatcher for every connected location:
 
-- dispatcher venv: `C:/Z/pyrepl-dispatcher/.venv` with `python-repl-mcp 0.2.2`;
-- cells import the dispatcher venv site-packages; install extra libraries there.
-  An editable `.pth` install only becomes visible after `repl_reset()` (a new worker).
-- entry: `pool: true`, `disabled: true`, `cwd: C:/Z/pyrepl-dispatcher`;
+- dispatcher venv: the shared `C:/Z/py/.venv` with `python-repl-mcp 0.2.2`;
+- dispatcher and workers use `C:/Z/py/.venv`; cells import that venv's site-packages
+  (AtlaWire 0.9.18 is available there). An editable `.pth` install becomes visible
+  after `repl_reset()` (a new worker).
+- entry: `pool: true`, `disabled: true`, `cwd: C:/Z/py`;
 - `PYTHON_REPL_MCP_OPENCODE_SERVER=auto` and the absolute native
   `opencode-cli.exe` path;
 - the entry is connected per location; workers start only on first use.
