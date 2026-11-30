@@ -6,6 +6,7 @@ The limits are initial defaults and are not a measured capacity claim.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -19,8 +20,10 @@ if TYPE_CHECKING:  # pragma: no cover - type-only import avoids a runtime cycle
 
 WORKDIR_ENV: Final = "PYTHON_REPL_MCP_WORKDIR"
 SESSION_ENV: Final = "PYTHON_REPL_MCP_SESSION"
+IDLE_ENV: Final = "PYTHON_REPL_MCP_IDLE_TIMEOUT"
 DEFAULT_SESSION: Final = "default"
 MAX_SESSION_ID_CHARS: Final = 512
+DEFAULT_IDLE_SECONDS: Final = 30.0 * 60.0
 
 AfterSpawnHook = Callable[["Kernel"], Awaitable[None]]
 BeforeConfirmExitHook = Callable[["Kernel"], Awaitable[None]]
@@ -51,6 +54,7 @@ class Config:
     default_timeout: float = 30.0
     max_timeout: float = 600.0
     cleanup_timeout: float = 5.0
+    idle_timeout: float = DEFAULT_IDLE_SECONDS
     hooks: Hooks | None = field(default=None)
     opencode: OpenCode | None = None
 
@@ -63,4 +67,18 @@ def load_config() -> Config:
     session_id = os.environ.get(SESSION_ENV)
     if session_id is not None and (not session_id or len(session_id) > MAX_SESSION_ID_CHARS):
         raise ValueError(f"{SESSION_ENV} must be a nonempty string of at most {MAX_SESSION_ID_CHARS} characters")
-    return Config(workdir=workdir.resolve(), session_id=session_id or None, opencode=OpenCode.from_environment())
+    idle_raw = os.environ.get(IDLE_ENV)
+    idle_timeout = DEFAULT_IDLE_SECONDS
+    if idle_raw is not None:
+        try:
+            idle_timeout = float(idle_raw)
+        except ValueError as exc:
+            raise ValueError(f"{IDLE_ENV} must be a number of seconds (0 disables idle eviction)") from exc
+        if not math.isfinite(idle_timeout) or idle_timeout < 0:
+            raise ValueError(f"{IDLE_ENV} must be a finite nonnegative number of seconds")
+    return Config(
+        workdir=workdir.resolve(),
+        session_id=session_id or None,
+        idle_timeout=idle_timeout,
+        opencode=OpenCode.from_environment(),
+    )

@@ -69,6 +69,7 @@ class _Slot:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     lifecycle: asyncio.Task[None] | None = None
     generation: int = 0
+    idle_timer: asyncio.TimerHandle | None = None
 
 
 @dataclass(slots=True)
@@ -206,6 +207,7 @@ class ReplService:
                 self._retire_in_background(slot, kernel)
                 raise
             self._reap(slot, kernel)
+            self._arm_idle(slot)
             return replace(
                 outcome,
                 kernel_id=kernel.kernel_id,
@@ -375,6 +377,7 @@ class ReplService:
                 self._remove(slot)
                 raise
             await self._start_kernel(slot, kernel)
+            self._arm_idle(slot)
         except BaseException:
             current = slot.kernel
             if self._slots.get(slot.session_id) is slot and current.is_closed:
@@ -432,6 +435,7 @@ class ReplService:
             # a startup waiter that becomes runnable afterwards cannot submit.
             slots = list(self._slots.values())
             for slot in slots:
+                self._cancel_idle(slot)
                 slot.kernel.request_close()
             task = asyncio.get_running_loop().create_task(self._do_close(slots))
             self._shutdown_task = task
@@ -647,6 +651,7 @@ class ReplService:
 
     def _replace(self, slot: _Slot) -> Kernel:
         self._check_open()
+        self._cancel_idle(slot)
         if self.pooled and slot.kernel.workdir is not None:
             self._invalidate_preflights(slot.session_id)
         kernel = self._new_kernel(slot.session_id)
@@ -797,7 +802,40 @@ class ReplService:
         self._queue_retired_spool(kernel)
         self._remove(slot)
 
+    def _cancel_idle(self, slot: _Slot) -> None:
+        if slot.idle_timer is not None:
+            slot.idle_timer.cancel()
+            slot.idle_timer = None
+
+    def _arm_idle(self, slot: _Slot) -> None:
+        """Start the idle window for a ready, current worker."""
+        self._cancel_idle(slot)
+        if self._config.idle_timeout <= 0 or self._closed:
+            return
+        if self._slots.get(slot.session_id) is not slot:
+            return
+        if not slot.kernel.is_ready or slot.kernel.is_closing:
+            return
+        slot.idle_timer = asyncio.get_running_loop().call_later(
+            self._config.idle_timeout, self._idle_expired, slot, slot.generation
+        )
+
+    def _idle_expired(self, slot: _Slot, generation: int) -> None:
+        slot.idle_timer = None
+        if self._closed or self._slots.get(slot.session_id) is not slot or slot.generation != generation:
+            return
+        if slot.kernel.is_closing or not slot.kernel.is_ready:
+            return
+        if slot.lock.locked() or self._lifecycle_active(slot):
+            # A new call or reset owns the slot; its completion re-arms the timer.
+            if not self._lifecycle_active(slot):
+                self._arm_idle(slot)
+            return
+        # Idle eviction uses the explicit stop path and never replays work.
+        self._track(asyncio.get_running_loop().create_task(self.stop(slot.session_id)))
+
     def _remove(self, slot: _Slot) -> None:
+        self._cancel_idle(slot)
         if self._slots.get(slot.session_id) is slot:
             del self._slots[slot.session_id]
             if self.pooled and slot.kernel.workdir is not None:

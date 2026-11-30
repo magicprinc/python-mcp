@@ -806,3 +806,46 @@ async def test_execution_reports_kernel_workdir_type_and_json(workdir: Path) -> 
         assert fresh.kernel_id != outcome.kernel_id and fresh.fresh_kernel is True
     finally:
         await service.close()
+
+
+async def test_idle_worker_is_stopped_after_the_ttl(workdir: Path) -> None:
+    service = start_service(workdir, idle_timeout=0.3)
+    try:
+        first = await service.execute("a", "import os\nmarker = 1\nos.getpid()", 10)
+        pid = int(first.result or 0)
+        await wait_until(lambda: service.session_count == 0, timeout_seconds=5, message="the idle worker to expire")
+        await wait_dead(pid)
+        fresh = await service.execute("a", "'marker' in globals()", 10)
+        assert fresh.fresh_kernel is True and fresh.result == "False"
+    finally:
+        await service.close()
+
+
+async def test_ttl_does_not_kill_an_active_cell(workdir: Path) -> None:
+    ready, release = workdir / "ready", workdir / "release"
+    service = start_service(workdir, idle_timeout=0.3)
+    running = None
+    try:
+        assert (await service.execute("a", "import os\nos.getpid()", 10)).ok
+        code = (
+            "import time\n"
+            f"open({str(ready)!r}, 'w').write('1')\n"
+            f"while not __import__('os').path.exists({str(release)!r}):\n"
+            "    time.sleep(0.01)\n"
+        )
+        running = asyncio.create_task(service.execute("a", code, 10))
+        await wait_until(ready.exists, message="the held cell")
+        await asyncio.sleep(0.6)
+        assert service.session_count == 1, "TTL must not kill an executing cell"
+        release.write_text("1", encoding="utf-8")
+        await asyncio.wait_for(running, 10)
+        await wait_until(
+            lambda: service.session_count == 0, timeout_seconds=5, message="the worker to expire after completion"
+        )
+    finally:
+        release.write_text("1", encoding="utf-8")
+        if running is not None and not running.done():
+            running.cancel()
+            with contextlib.suppress(BaseException):
+                await running
+        await service.close()
