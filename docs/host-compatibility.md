@@ -37,7 +37,7 @@ Use an invocation-local `--patch` in an isolated `DSH_HOME`. Replace the example
         cwd: 'C:/TMP/opencode/dsh-repl-compat'
 ```
 
-Start an approved isolated DSH profile that supports continuing the same chat. If testing the web profile on DSH `0.2.2-rc.5`, use `dsh web --patch <file> --no-open --port 0` in this order; omit the web launch if it is not needed. An unauthenticated `headless` probe stopped at `MISSING_CREDENTIAL` before mounting MCP; that is a blocked result, not a compatibility verdict. Signing in inside a disposable `DSH_HOME` is required before this step can run. On this wheel, OpenCode 2.4.3 passed the full pooled probe and Command Code 1.93.5 passed a native single-session run (persistence, `.py` with shared state, exception retention, reset and stop). Concurrent two-chat isolation in Command Code and every DSH receipt remain pending; an unauthenticated disposable DSH profile is still a blocked result, not a compatibility verdict.
+Start an approved isolated DSH profile that supports continuing the same chat. If testing the web profile on DSH `0.2.2-rc.5`, use `dsh web --patch <file> --no-open --port 0` in this order; omit the web launch if it is not needed. An unauthenticated `headless` probe stopped at `MISSING_CREDENTIAL` before mounting MCP; that is a blocked result, not a compatibility verdict. Signing in inside a disposable `DSH_HOME` is required before this step can run. This handover targets OpenCode; DSH and Command Code acceptance is scheduled separately by the owner after the OpenCode handover, so their historical results are not part of this acceptance.
 
 ### Command Code
 

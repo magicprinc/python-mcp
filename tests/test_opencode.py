@@ -29,7 +29,7 @@ def reply_for(chat: str, directory: Path) -> bytes:
 
 
 def serve(monkeypatch: pytest.MonkeyPatch, body: bytes) -> None:
-    async def reply(_host: OpenCode, _chat: str, _dispatcher: Path, _deadline: float) -> bytes:
+    async def reply(_host: OpenCode, _chat: str, _dispatcher: Path, _deadline: float, **_kwargs: object) -> bytes:
         return body
 
     monkeypatch.setattr(OpenCode, "_session_reply", reply)

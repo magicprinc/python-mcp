@@ -29,6 +29,7 @@ _DEFAULT_MAX_OUTPUT: Final = 256 * 1024
 _DEFAULT_EXIT_SECONDS: Final = 5.0
 
 type BeforePublish = Callable[[int], Awaitable[None]]
+type BeforeExit = Callable[[], Awaitable[None]]
 
 
 class HelperTimeout(Exception):
@@ -66,6 +67,7 @@ async def run_helper(
     max_output: int = _DEFAULT_MAX_OUTPUT,
     exit_seconds: float = _DEFAULT_EXIT_SECONDS,
     before_publish: BeforePublish | None = None,
+    before_exit: BeforeExit | None = None,
 ) -> tuple[int, bytes]:
     """Run one bounded child and return its exit status and captured stdout.
 
@@ -111,13 +113,14 @@ async def run_helper(
             raise HelperFailed("the helper exit was not observed")
         return status, bytes(reply.output)
     finally:
-        await _settle(transport, reply, exit_seconds)
+        await _settle(transport, reply, exit_seconds, before_exit)
 
 
 async def _settle(
     transport: asyncio.SubprocessTransport | None,
     reply: _Reply,
     exit_seconds: float,
+    before_exit: BeforeExit | None,
 ) -> None:
     if transport is None:
         return
@@ -127,6 +130,9 @@ async def _settle(
             process.kill()
     if not transport.is_closing():
         transport.close()
+    if before_exit is not None:
+        # Test seam: observe cancellation while the native exit is pending.
+        await before_exit()
     if reply.closed.done():
         return
     waiter = asyncio.ensure_future(_wait_closed(reply, exit_seconds))

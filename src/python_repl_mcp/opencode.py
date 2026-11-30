@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Final, cast
 
 from python_repl_mcp._helper import (
+    BeforePublish,
     ExitUnconfirmed,
     HelperFailed,
     HelperOutput,
@@ -75,13 +76,25 @@ class OpenCode:
             raise ValueError(f"{CLI_ENV} must be the absolute path to the native OpenCode .exe")
         return cls(server, cli)
 
-    async def workdir(self, session_id: str, dispatcher_workdir: Path, *, deadline: float | None = None) -> Path:
+    async def workdir(
+        self,
+        session_id: str,
+        dispatcher_workdir: Path,
+        *,
+        deadline: float | None = None,
+        abandoned: asyncio.Event | None = None,
+        before_publish: BeforePublish | None = None,
+    ) -> Path:
         if self.cli is None or not os.environ.get(AUTH_ENV[0]):
             raise SessionDirectoryUnavailable("pooled OpenCode requires a native CLI and host authentication")
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + _LOOKUP_SECONDS
         try:
-            reply = await self._session_reply(session_id, dispatcher_workdir, deadline)
+            if abandoned is not None and abandoned.is_set():
+                raise LookupFailed("the caller left before the lookup started")
+            reply = await self._session_reply(session_id, dispatcher_workdir, deadline, before_publish=before_publish)
+            if abandoned is not None and abandoned.is_set():
+                raise LookupFailed("the caller left before the directory check")
             path = _directory(reply, session_id)
             if path is not None and await self._is_directory(path, dispatcher_workdir, deadline):
                 return path
@@ -92,7 +105,13 @@ class OpenCode:
             pass
         raise SessionDirectoryUnavailable("could not resolve this chat's directory from the configured OpenCode host")
 
-    async def _session_reply(self, session_id: str, dispatcher_workdir: Path, deadline: float) -> bytes:
+    async def _session_reply(
+        self,
+        session_id: str,
+        dispatcher_workdir: Path,
+        deadline: float,
+        before_publish: BeforePublish | None = None,
+    ) -> bytes:
         status, output = await self._run(
             [
                 str(self.cli),
@@ -106,6 +125,7 @@ class OpenCode:
             cwd=dispatcher_workdir,
             env=_cli_environment(),
             deadline=deadline,
+            before_publish=before_publish,
         )
         if status != 0:
             raise LookupFailed("OpenCode session lookup failed")
@@ -129,6 +149,7 @@ class OpenCode:
         cwd: Path,
         env: Mapping[str, str],
         deadline: float,
+        before_publish: BeforePublish | None = None,
     ) -> tuple[int, bytes]:
         try:
             return await run_helper(
@@ -138,6 +159,7 @@ class OpenCode:
                 deadline=deadline,
                 max_output=_MAX_REPLY_BYTES,
                 exit_seconds=_EXIT_SECONDS,
+                before_publish=before_publish,
             )
         except HelperTimeout as exc:
             raise LookupFailed("the OpenCode helper deadline expired") from exc

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Final
 
 from python_repl_mcp._helper import (
+    BeforeExit,
     BeforePublish,
     HelperFailed,
     HelperOutput,
@@ -28,6 +29,9 @@ FILE_BYTES_LIMIT: Final = MAX_FRAME_BYTES + 3
 # The reply body adds the resolved path to the script bytes.
 _OUTPUT_LIMIT: Final = FILE_BYTES_LIMIT + 32 * 1024
 _EXIT_SECONDS: Final = 5.0
+# A stable local launch directory: the chat directory may be renamed while a
+# warm worker keeps its namespace, and the script path is already absolute.
+_LAUNCH_DIRECTORY: Final = Path(__file__).resolve().parent
 _READ_CODE: Final = """
 import os, sys
 try:
@@ -66,9 +70,10 @@ async def read_script(
     workdir: Path,
     deadline: float,
     before_publish: BeforePublish | None = None,
+    before_exit: BeforeExit | None = None,
 ) -> tuple[Path, str]:
     """Resolve and read one UTF-8 script outside the dispatcher process."""
-    status, output = await _run(file_path, workdir, deadline, before_publish)
+    status, output = await _run(file_path, workdir, deadline, before_publish, before_exit)
     if status == 4:
         raise FileError(f"file not found: {file_path}")
     if status == 3:
@@ -93,6 +98,7 @@ async def _run(
     workdir: Path,
     deadline: float,
     before_publish: BeforePublish | None,
+    before_exit: BeforeExit | None,
 ) -> tuple[int, bytes]:
     argv = [
         _python(),
@@ -108,12 +114,13 @@ async def _run(
     try:
         return await run_helper(
             argv,
-            cwd=workdir,
+            cwd=_LAUNCH_DIRECTORY,
             env=base_environment(),
             deadline=deadline,
             max_output=_OUTPUT_LIMIT,
             exit_seconds=_EXIT_SECONDS,
             before_publish=before_publish,
+            before_exit=before_exit,
         )
     except HelperTimeout as exc:
         raise FileError("reading the script exceeded the file-preflight budget") from exc

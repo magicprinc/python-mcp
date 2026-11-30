@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import msvcrt
 import os
+import sys
 from pathlib import Path
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from python_repl_mcp import worker
 from python_repl_mcp.worker import _Namespace, _run_cell, _safe_repr
 
 
@@ -229,3 +233,41 @@ def test_interrupted_capture_restore_is_fatal(monkeypatch: pytest.MonkeyPatch, t
 def test_globals_clear_does_not_remove_the_capture_helper() -> None:
     result, error, _ = run("globals().clear()" + chr(10) + "42")
     assert error is None and result == "42"
+
+
+def test_restore_repairs_both_tables_after_a_flush_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A raising Python flush must not skip native descriptor restoration."""
+    devnull = os.open(os.devnull, os.O_RDWR)
+    out = os.open(tmp_path / "out.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY, 0o600)
+    err = os.open(tmp_path / "err.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY, 0o600)
+    saved_fd = {1: os.dup(1), 2: os.dup(2)}
+    saved_handle = {1: worker._standard_handle(1), 2: worker._standard_handle(2)}
+    original_streams = (sys.stdout, sys.stderr)
+
+    class Wrapper:
+        def flush(self) -> None:
+            raise RuntimeError("flush boom")
+
+    try:
+        worker._redirect(out, 1)
+        worker._redirect(err, 2)
+        monkeypatch.setattr(sys, "stdout", Wrapper())
+        monkeypatch.setattr(sys, "stderr", Wrapper())
+        assert worker._restore(devnull) is False
+        # CRT writes must reach the new destination, and each Win32 standard
+        # handle must agree with its CRT descriptor.
+        for descriptor, which in ((1, -11), (2, -12)):
+            assert int(worker._kernel32.GetStdHandle(which & 0xFFFFFFFF)) == msvcrt.get_osfhandle(descriptor)
+        os.write(1, b"after-restore")
+        os.write(2, b"after-restore")
+        assert (tmp_path / "out.bin").stat().st_size == 0
+        assert (tmp_path / "err.bin").stat().st_size == 0
+    finally:
+        sys.stdout, sys.stderr = original_streams
+        os.dup2(saved_fd[1], 1)
+        os.dup2(saved_fd[2], 2)
+        worker._set_std_handle(worker._STD_HANDLE[1], saved_handle[1])
+        worker._set_std_handle(worker._STD_HANDLE[2], saved_handle[2])
+        for descriptor in (saved_fd[1], saved_fd[2], out, err, devnull):
+            with contextlib.suppress(OSError):
+                os.close(descriptor)

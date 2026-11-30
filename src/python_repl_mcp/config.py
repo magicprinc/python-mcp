@@ -26,6 +26,7 @@ AfterSpawnHook = Callable[["Kernel"], Awaitable[None]]
 BeforeConfirmExitHook = Callable[["Kernel"], Awaitable[None]]
 BeforeTransportPublishHook = Callable[["Kernel", asyncio.SubprocessTransport], Awaitable[None]]
 BeforeHelperPublishHook = Callable[[int], Awaitable[None]]
+BeforeHelperExitHook = Callable[[], Awaitable[None]]
 ExecutionWaitingHook = Callable[[str], Awaitable[None]]
 
 
@@ -37,6 +38,7 @@ class Hooks:
     before_transport_publish: BeforeTransportPublishHook | None = None
     before_confirm_exit: BeforeConfirmExitHook | None = None
     before_helper_publish: BeforeHelperPublishHook | None = None
+    before_helper_exit: BeforeHelperExitHook | None = None
     execution_waiting: ExecutionWaitingHook | None = None
 
 

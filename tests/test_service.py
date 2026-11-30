@@ -323,7 +323,7 @@ async def test_pooled_old_file_does_not_rebind_after_worker_in_new_directory_die
 async def test_pooled_invalid_cli_reply_rejects_without_retaining_capacity(
     workdir: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    async def reply(_host: OpenCode, chat: str, _dispatcher: Path, _deadline: float) -> bytes:
+    async def reply(_host: OpenCode, chat: str, _dispatcher: Path, _deadline: float, **_kwargs: object) -> bytes:
         if chat == "bad":
             return b"[" * 30_000 + b"]" * 30_000
         return json.dumps({"data": {"id": chat, "location": {"directory": str(workdir)}}}).encode()

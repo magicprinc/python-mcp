@@ -16,7 +16,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pydantic import ValidationError
 
@@ -90,6 +90,7 @@ class ReplService:
         # File-read owners are cancelled at shutdown; lookups and lifecycle
         # owners are joined through their own bounded deadlines.
         self._file_readers: set[asyncio.Task[object]] = set()
+        self._shutdown_join: asyncio.Future[object] | None = None
         self._directory_lookups = asyncio.Semaphore(config.max_sessions)
         self._file_reads = asyncio.Semaphore(config.max_sessions)
         # A helper that may still be running must not be followed by another one.
@@ -307,8 +308,15 @@ class ReplService:
             if self._file_reads_blocked:
                 raise FileError("an earlier file-read helper did not confirm exit; restart the MCP server")
             hooks = self._config.hooks
-            before = hooks.before_helper_publish if hooks is not None else None
-            return await fileio.read_script(file_path, workdir, deadline, before_publish=before)
+            before_publish = hooks.before_helper_publish if hooks is not None else None
+            before_exit = hooks.before_helper_exit if hooks is not None else None
+            return await fileio.read_script(
+                file_path,
+                workdir,
+                deadline,
+                before_publish=before_publish,
+                before_exit=before_exit,
+            )
         except ExitUnconfirmed as exc:
             self._file_reads_blocked = True
             raise FileError("an earlier file-read helper did not confirm exit; restart the MCP server") from exc
@@ -426,7 +434,14 @@ class ReplService:
         try:
             pending = [task for task in self._tasks if not task.done()]
             if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+                join = asyncio.ensure_future(asyncio.gather(*pending, return_exceptions=True))
+                self._shutdown_join = cast("asyncio.Future[object]", join)
+                try:
+                    await asyncio.shield(join)
+                except asyncio.CancelledError:
+                    # A cancelled shutdown waiter must not cancel the owners'
+                    # exit confirmation; `_shutdown_join` keeps them joinable.
+                    raise
         finally:
             # Cancellation of the lifespan must not leave a ready worker's
             # Job Object or transport open.
@@ -550,26 +565,48 @@ class ReplService:
             )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._config.handshake_timeout
+        abandoned = asyncio.Event()
         # The permit wait is the caller's: a cancelled or expired call never
         # leaves a helper queued to start later.
         try:
             await asyncio.wait_for(self._directory_lookups.acquire(), max(0.0, deadline - loop.time()))
         except TimeoutError as exc:
             raise SessionDirectoryUnavailable("the chat-directory lookup did not start in time") from exc
-        lookup = loop.create_task(self._lookup(opencode, session_id, deadline))
+        lookup = loop.create_task(self._lookup(opencode, session_id, deadline, abandoned))
         self._track(lookup)
         # Ownership transferred: a leaving caller stops waiting, not the cleanup.
-        return await asyncio.shield(lookup)
+        try:
+            return await asyncio.wait_for(asyncio.shield(lookup), max(0.0, deadline - loop.time()))
+        except TimeoutError as exc:
+            abandoned.set()
+            raise SessionDirectoryUnavailable("the chat-directory lookup did not finish in time") from exc
+        except asyncio.CancelledError:
+            abandoned.set()
+            raise
 
-    async def _lookup(self, opencode: OpenCode, session_id: str, deadline: float) -> Path:
+    async def _lookup(
+        self,
+        opencode: OpenCode,
+        session_id: str,
+        deadline: float,
+        abandoned: asyncio.Event,
+    ) -> Path:
         try:
             self._check_open()
             if self._lookup_blocked:
                 raise SessionDirectoryUnavailable(
                     "an earlier chat-directory helper did not confirm exit; restart the MCP server"
                 )
+            hooks = self._config.hooks
+            before = hooks.before_helper_publish if hooks is not None else None
             try:
-                return await opencode.workdir(session_id, self._config.workdir, deadline=deadline)
+                return await opencode.workdir(
+                    session_id,
+                    self._config.workdir,
+                    deadline=deadline,
+                    abandoned=abandoned,
+                    before_publish=before,
+                )
             except ExitUnconfirmed:
                 # Fail closed: never launch another helper beside one that may
                 # still be alive. Warm chats keep working; new ones need a restart.
