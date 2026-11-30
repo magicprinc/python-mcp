@@ -133,10 +133,14 @@ def _render(model: ResultModel) -> str:
     return "\n".join(parts)
 
 
-def _result(model: ResultModel, *, is_error: bool) -> CallToolResult:
+def _result(model: ResultModel, *, is_error: bool, include_result_json: bool = False) -> CallToolResult:
+    structured = model.model_dump(mode="json", exclude_none=True)
+    if include_result_json and "result_json" not in structured:
+        # A displayed None carries JSON null; exclude_none must not drop it.
+        structured["result_json"] = None
     return CallToolResult(
         content=[TextContent(type="text", text=_render(model))],
-        structured_content=model.model_dump(mode="json", exclude_none=True),
+        structured_content=structured,
         is_error=is_error,
     )
 
@@ -184,6 +188,7 @@ def _execution_result(outcome: ExecuteOutcome) -> CallToolResult:
             error=error,
         ),
         is_error=False,
+        include_result_json=outcome.result_json is not None,
     )
 
 

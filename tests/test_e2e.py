@@ -880,6 +880,9 @@ async def test_result_metadata_kernel_workdir_and_truncation(workdir: Path, chat
 
         none = structured(await execute(session, chat_id, "None"))
         assert none["result_type"] == "NoneType" and "result" not in none
+        assert "result_json" in none and none["result_json"] is None
+        statement = structured(await execute(session, chat_id, "x = 1"))
+        assert "result_json" not in statement
 
         long = structured(await execute(session, chat_id, "'x' * 20_000"))
         assert long["result_truncated"] is True and len(str(long["result"])) == 8_192

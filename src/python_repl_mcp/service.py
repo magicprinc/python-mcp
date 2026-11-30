@@ -664,6 +664,7 @@ class ReplService:
         slot.state = SlotState.STARTING
         task = kernel.ensure_started()
         self._track(task)
+        task.add_done_callback(lambda _: self._arm_started(slot, kernel))
         await self._await_start(slot, kernel, task)
         if not kernel.is_ready:
             slot.state = SlotState.CLOSING
@@ -822,17 +823,36 @@ class ReplService:
 
     def _idle_expired(self, slot: _Slot, generation: int) -> None:
         slot.idle_timer = None
+        # Give a cell already queued for this worker one loop turn to acquire
+        # the slot; only then claim the stop lifecycle synchronously.
+        asyncio.get_running_loop().call_soon(self._idle_claim, slot, generation)
+
+    def _idle_claim(self, slot: _Slot, generation: int) -> None:
         if self._closed or self._slots.get(slot.session_id) is not slot or slot.generation != generation:
             return
         if slot.kernel.is_closing or not slot.kernel.is_ready:
             return
         if slot.lock.locked() or self._lifecycle_active(slot):
-            # A new call or reset owns the slot; its completion re-arms the timer.
+            # A call or reset owns the slot; its completion re-arms the timer.
             if not self._lifecycle_active(slot):
                 self._arm_idle(slot)
             return
-        # Idle eviction uses the explicit stop path and never replays work.
-        self._track(asyncio.get_running_loop().create_task(self.stop(slot.session_id)))
+        # Same-turn lifecycle claim: a later execute sees SessionBusy, never a
+        # killed cell. Idle eviction uses the explicit stop path.
+        claimed = self._claim_retained_spools()
+
+        async def operation() -> None:
+            try:
+                await self._do_stop(slot)
+            finally:
+                self._drop_spools(claimed)
+
+        self._start_lifecycle(slot, operation())
+
+    def _arm_started(self, slot: _Slot, kernel: Kernel) -> None:
+        """Arm TTL after a service-owned start even if its waiter was cancelled."""
+        if self._slots.get(slot.session_id) is slot and slot.kernel is kernel and kernel.is_ready:
+            self._arm_idle(slot)
 
     def _remove(self, slot: _Slot) -> None:
         self._cancel_idle(slot)

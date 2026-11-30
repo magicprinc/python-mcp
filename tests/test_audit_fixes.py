@@ -849,3 +849,34 @@ async def test_ttl_does_not_kill_an_active_cell(workdir: Path) -> None:
             with contextlib.suppress(BaseException):
                 await running
         await service.close()
+
+
+async def test_ttl_arms_after_a_cancelled_startup_waiter(workdir: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def before_publish(_kernel: object, _transport: object) -> None:
+        entered.set()
+        await release.wait()
+
+    service = start_service(workdir, idle_timeout=0.3, hooks=Hooks(before_transport_publish=before_publish))
+    waiter = None
+    try:
+        waiter = asyncio.create_task(service.execute("a", "1", 10))
+        await asyncio.wait_for(entered.wait(), 10)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        await wait_until(
+            lambda: bool(service._slots.get("a") and service._slots["a"].kernel.is_ready),
+            timeout_seconds=10,
+            message="the cancelled startup to become ready",
+        )
+        await wait_until(lambda: service.session_count == 0, timeout_seconds=5, message="the started worker to expire")
+    finally:
+        release.set()
+        if waiter is not None and not waiter.done():
+            waiter.cancel()
+            with contextlib.suppress(BaseException):
+                await waiter
+        await service.close()
