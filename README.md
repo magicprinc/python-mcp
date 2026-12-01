@@ -3,7 +3,8 @@
 [![CI](https://github.com/magicprinc/python-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/magicprinc/python-mcp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/magicprinc/python-mcp?sort=semver)](https://github.com/magicprinc/python-mcp/releases)
 [![PyPI](https://img.shields.io/pypi/v/python-repl-mcp?label=PyPI&logo=pypi&logoColor=white)](https://pypi.org/project/python-repl-mcp/)
-[![Python](https://img.shields.io/badge/python-3.14%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Python versions](https://img.shields.io/pypi/pyversions/python-repl-mcp?logo=python&logoColor=white)](https://pypi.org/project/python-repl-mcp/)
+[![Status](https://img.shields.io/pypi/status/python-repl-mcp)](https://pypi.org/project/python-repl-mcp/)
 [![Platform](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![MCP](https://img.shields.io/badge/MCP-stdio-6E56CF)](https://modelcontextprotocol.io/)
 [![License](https://img.shields.io/github/license/magicprinc/python-mcp)](LICENSE)
@@ -54,7 +55,7 @@ uv pip install --python .\.venv\Scripts\python.exe python-repl-mcp
 Without a package index, the wheel attached to a GitHub release installs the same way:
 
 ```powershell
-uv pip install https://github.com/magicprinc/python-mcp/releases/download/v0.2.5/python_repl_mcp-0.2.5-py3-none-any.whl
+uv pip install https://github.com/magicprinc/python-mcp/releases/download/v0.2.6/python_repl_mcp-0.2.6-py3-none-any.whl
 ```
 
 From a checkout of this repository, install the source tree with `-e`:

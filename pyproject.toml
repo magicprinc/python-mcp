@@ -4,12 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "python-repl-mcp"
-version = "0.2.5"
+version = "0.2.6"
 description = "Persistent Python REPL MCP server for OpenCode chats"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.14"
+keywords = ["mcp", "model context protocol", "repl", "python", "agent", "opencode"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Win32 (MS Windows)",
+  "Intended Audience :: Developers",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Interpreters",
+]
 dependencies = ["mcp==2.3.0", "pydantic>=2.14,<3"]
 
 [project.optional-dependencies]
