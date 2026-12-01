@@ -282,3 +282,23 @@ Use the verification receipt next to the wheel for the exact source
 revision, SHA-256 and tested host versions. The OpenCode configuration
 sets `"protocol": "2026-07-28"`. For isolated rollback, reinstall the
 previous published `v0.1.4` wheel into the disposable venv.
+
+## Repository policy (GitHub)
+
+The default branch is covered by the ruleset `main: review and CI required`
+(id `28439081`): no deletion, no force push, a pull request with one approval
+and resolved review threads, and the `Windows tests` status check.
+
+The repository-admin role bypasses the ruleset. GitHub rejects approving your
+own pull request, and this repository has a single maintainer, so without the
+bypass `main` could not be merged at all. Direct pushes by the owner keep
+working; outside contributors go through a reviewed pull request.
+
+- Dependabot (`.github/dependabot.yml`) keeps the pinned actions and the Python
+  dependencies current; minor and patch Python updates arrive as one grouped PR.
+- CodeQL (`.github/workflows/codeql.yml`) analyses Python on every push, on pull
+  requests and weekly; findings appear in the repository Security tab.
+- `SECURITY.md` routes reports through GitHub private vulnerability reporting.
+
+Every action in every workflow is pinned to a full commit SHA. Update a pin by
+accepting the matching Dependabot pull request instead of editing the SHA by hand.
