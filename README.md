@@ -43,6 +43,10 @@ uv pip install --python .\.venv\Scripts\python.exe .
 .\.venv\Scripts\python.exe -P -m python_repl_mcp.server
 ```
 
+On this machine the local agents share `C:\Z\py\.venv`; install the wheel
+there with `uv pip install --python C:\Z\py\.venv\Scripts\python.exe <wheel>`.
+The dispatcher and workers then use that venv's site-packages for cells.
+
 Configure OpenCode to launch the interpreter used to install the package. Replace
 the example path with its absolute path. The server speaks MCP over stdin/stdout
 only. Verified against OpenCode v2.4.2's

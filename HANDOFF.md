@@ -20,18 +20,29 @@ re-reading data every call would be wasteful.
 
 ## Install from this repository
 
-Use `uv` with CPython 3.14.x. From a disposable workspace, create its own
-venv and install the candidate wheel:
+### Local shared venv (this machine)
+
+The local agents use the shared server venv; do not create a project or
+dispatcher venv. Install the candidate wheel there:
 
 ```powershell
-uv venv --python 3.14 .venv
-$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
-uv pip install --python $python D:\REPO\github\python-mcp\target\0.2.4\python_repl_mcp-0.2.4-py3-none-any.whl
-& $python -c "import python_repl_mcp; print(python_repl_mcp.__version__)"
+uv pip install --python C:\Z\py\.venv\Scripts\python.exe D:\REPO\github\python-mcp\target\0.2.4\python_repl_mcp-0.2.4-py3-none-any.whl
+C:\Z\py\.venv\Scripts\python.exe -c "import python_repl_mcp, atlawire; print(python_repl_mcp.__version__, atlawire.__version__)"
 ```
 
-Install into the interpreter that launches the server. Installing into a
-shared venv or changing a live host's wiring is a separate rollout step.
+The dispatcher and every spawned worker use this interpreter and its
+site-packages, so libraries such as AtlaWire are available to cells. The live
+OpenCode entry and the shared venv are already wired; a wheel upgrade needs a
+reconnect of the location.
+
+### Isolated test or rollback venv
+
+For acceptance or rollback, use a disposable venv outside the live setup:
+
+```powershell
+uv venv --python 3.14 <scratch>\.venv
+uv pip install --python <scratch>\.venv\Scripts\python.exe D:\REPO\github\python-mcp\target\0.2.4\python_repl_mcp-0.2.4-py3-none-any.whl
+```
 
 Expected version: `0.2.4` (SHA-256 `ed940ffdc3dce4ae1668c94ab0b0db9abbb14f0bcb5f1adb7434d22e5d30477f`).
 
