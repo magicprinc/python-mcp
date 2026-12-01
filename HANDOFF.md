@@ -1,4 +1,4 @@
-# Agent handoff — python-repl-mcp 0.2.4
+# Agent handoff — python-repl-mcp 0.2.5
 
 Repository: <https://github.com/magicprinc/python-mcp>
 Previous published version: `v0.1.4`
@@ -26,7 +26,7 @@ The local agents use the shared server venv; do not create a project or
 dispatcher venv. Install the candidate wheel there:
 
 ```powershell
-uv pip install --python C:\Z\py\.venv\Scripts\python.exe D:\REPO\github\python-mcp\target\0.2.4\python_repl_mcp-0.2.4-py3-none-any.whl
+uv pip install --python C:\Z\py\.venv\Scripts\python.exe D:\REPO\github\python-mcp\target\0.2.5\python_repl_mcp-0.2.5-py3-none-any.whl
 C:\Z\py\.venv\Scripts\python.exe -c "import python_repl_mcp, atlawire; print(python_repl_mcp.__version__, atlawire.__version__)"
 ```
 
@@ -41,10 +41,10 @@ For acceptance or rollback, use a disposable venv outside the live setup:
 
 ```powershell
 uv venv --python 3.14 <scratch>\.venv
-uv pip install --python <scratch>\.venv\Scripts\python.exe D:\REPO\github\python-mcp\target\0.2.4\python_repl_mcp-0.2.4-py3-none-any.whl
+uv pip install --python <scratch>\.venv\Scripts\python.exe D:\REPO\github\python-mcp\target\0.2.5\python_repl_mcp-0.2.5-py3-none-any.whl
 ```
 
-Expected version: `0.2.4` (SHA-256 `ed940ffdc3dce4ae1668c94ab0b0db9abbb14f0bcb5f1adb7434d22e5d30477f`).
+Expected version: `0.2.5` (SHA-256 `f8e40a8063a4a55ef20521877e51f7b7281a435c05d89a40baf3552b7dbbbab6`).
 
 Requirements: Windows 10/11, CPython 3.14.x, `uv`, `mcp==2.3.0`,
 `pydantic>=2.14,<3`. Use the interpreter/venv that launches the server; its
@@ -139,7 +139,7 @@ process-wide environment key is set.
 
 The verified desktop setup uses one dispatcher for every connected location:
 
-- dispatcher venv: the shared `C:/Z/py/.venv` with `python-repl-mcp 0.2.4`;
+- dispatcher venv: the shared `C:/Z/py/.venv` with `python-repl-mcp 0.2.5`;
 - dispatcher and workers use `C:/Z/py/.venv`; cells import that venv's site-packages
   (AtlaWire 0.9.18 is available there). An editable `.pth` install becomes visible
   after `repl_reset()` (a new worker).
