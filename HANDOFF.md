@@ -324,3 +324,32 @@ Standing findings and why they are not defects:
   shielded shutdown owner and re-raises once the native exits are confirmed.
 - `pyproject.toml` "no lock file": dependencies are resolved from `pyproject.toml` by
   design; `mcp` is pinned exactly and `pydantic` is range-bounded.
+
+## Releasing
+
+A release is one tag push. `.github/workflows/release.yml` runs on `v*` tags and:
+
+1. refuses a tag that disagrees with `project.version` in `pyproject.toml`;
+2. builds the sdist and the wheel with `uv build`;
+3. publishes both to PyPI through OpenID Connect trusted publishing — there is no
+   `PYPI_TOKEN` secret anywhere;
+4. creates the GitHub release and attaches the same two files, which is also the
+   install path for people who do not want to use an index.
+
+The PyPI trusted publisher is registered once, with exactly these values:
+
+| Field | Value |
+|-------|-------|
+| PyPI project name | `python-repl-mcp` |
+| Owner | `magicprinc` |
+| Repository | `python-mcp` |
+| Workflow name | `release.yml` |
+| Environment | `pypi` |
+
+Tag only a commit whose `Windows tests` run on `main` is green: the release workflow
+does not repeat the test suite.
+
+```powershell
+git tag v0.2.5
+git push origin v0.2.5
+```
