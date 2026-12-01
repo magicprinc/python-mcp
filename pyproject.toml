@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "python-repl-mcp"
-version = "0.2.6"
-description = "Persistent Python REPL MCP server for OpenCode chats"
+version = "0.3.0"
+description = "Persistent Python REPL MCP server with explicit, UID-addressed sessions"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

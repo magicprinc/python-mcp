@@ -1,4 +1,8 @@
-"""Shared harness: real stdio transport, real processes, no mocks."""
+"""Shared harness: real stdio transport, real processes, no mocks.
+
+A session is always obtained explicitly: ``open_session`` returns the UID that
+every later call must pass.  Nothing here routes by chat, metadata or directory.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,6 @@ import gc
 import os
 import sys
 import time
-import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,7 +24,6 @@ from mcp.types import CallToolResult, TextContent
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
-SESSION_KEY = "ai.opencode/sessionID"
 
 
 @pytest.fixture
@@ -42,11 +44,6 @@ def workdir(tmp_path: Path) -> Path:
     return directory
 
 
-@pytest.fixture
-def chat_id() -> str:
-    return f"chat-{uuid.uuid4().hex}"
-
-
 def server_parameters(
     workdir: Path,
     extra_paths: list[Path] | None = None,
@@ -55,7 +52,6 @@ def server_parameters(
     paths = [str(SRC), *(str(path) for path in extra_paths or [])]
     env = {
         "PYTHONPATH": os.pathsep.join(paths),
-        "PYTHON_REPL_MCP_WORKDIR": str(workdir),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     env.update(extra_env or {})
@@ -84,27 +80,45 @@ async def connect(
 async def call(
     session: ClientSession,
     tool: str,
-    chat: str | None,
+    session_uid: str | None = None,
     **arguments: Any,
 ) -> CallToolResult:
-    if chat is None:
-        result = await session.call_tool(tool, arguments)
-    else:
-        result = await session.call_tool(tool, arguments, meta={SESSION_KEY: chat})
+    if session_uid is not None:
+        arguments = {"session_uid": session_uid, **arguments}
+    result = await session.call_tool(tool, arguments)
     assert isinstance(result, CallToolResult), f"unexpected result type {type(result)!r}"
     return result
 
 
+async def open_session(session: ClientSession, workdir: Path) -> str:
+    """Open the one session this UID names; fail loudly if the open was rejected."""
+    result = await call(session, "repl_open_session", workdir=str(workdir))
+    payload = structured(result)
+    assert result.is_error is False and payload["ok"] is True, payload
+    uid = payload["session_uid"]
+    assert isinstance(uid, str) and uid, "a ready open must publish a session UID"
+    return uid
+
+
 async def execute(
     session: ClientSession,
-    chat: str | None,
+    session_uid: str,
     code: str,
     timeout_seconds: float | None = None,
 ) -> CallToolResult:
     arguments: dict[str, Any] = {"code": code}
     if timeout_seconds is not None:
         arguments["timeout_seconds"] = timeout_seconds
-    return await call(session, "repl_execute", chat, **arguments)
+    return await call(session, "repl_execute", session_uid, **arguments)
+
+
+async def run_file(
+    session: ClientSession,
+    session_uid: str,
+    file_path: str,
+    **arguments: Any,
+) -> CallToolResult:
+    return await call(session, "repl_run_file", session_uid, file_path=file_path, **arguments)
 
 
 def structured(result: CallToolResult) -> dict[str, Any]:

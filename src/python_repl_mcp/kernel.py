@@ -25,9 +25,8 @@ from typing import Final, Literal, cast
 from pydantic import ValidationError
 
 from python_repl_mcp._winjob import Job
-from python_repl_mcp.config import Config
+from python_repl_mcp.config import AUTH_ENV, Config
 from python_repl_mcp.errors import CleanupIncomplete, KernelNotReady, KernelStartError
-from python_repl_mcp.opencode import AUTH_ENV
 from python_repl_mcp.protocol import (
     CAPTURE_BYTES,
     MAX_CAPTURE_CHARS,
@@ -107,10 +106,17 @@ class _KernelProtocol(asyncio.SubprocessProtocol):
 class Kernel:
     """Owns one worker process and its private pipes."""
 
-    def __init__(self, *, session_id: str, config: Config, on_dead: Callable[[Kernel], None] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        workdir: Path,
+        config: Config,
+        on_dead: Callable[[Kernel], None] | None = None,
+    ) -> None:
         self.session_id = session_id
         self._config = config
-        self.workdir: Path | None = config.workdir if config.opencode is None else None
+        self.workdir = workdir
         self.kernel_id: str = uuid.uuid4().hex[:8]
         self._on_dead = on_dead
         self._dead_reported = False
@@ -181,11 +187,10 @@ class Kernel:
             raise exc
 
     async def _spawn(self) -> None:
-        if self.workdir is None:
-            raise KernelStartError("the worker has no bound chat directory")
-        environment = None
-        if self._config.opencode is not None:
-            environment = {name: value for name, value in os.environ.items() if name.upper() not in AUTH_ENV}
+        # The caller's directory was checked before this point; a directory
+        # that vanished in between fails the spawn, never a silent fallback.
+        # Credentials are stripped unconditionally: the worker never needs them.
+        environment = {name: value for name, value in os.environ.items() if name.upper() not in AUTH_ENV}
         if self._tempdir is None:
             self._tempdir = Path(tempfile.mkdtemp(prefix="python-repl-mcp-"))
         self._job = Job()

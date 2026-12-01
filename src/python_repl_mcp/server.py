@@ -1,14 +1,15 @@
-"""MCP surface: four tools, session routing and result shaping.
+"""MCP surface: explicit sessions, execution and result shaping.
 
-Pooled OpenCode requires chat identity in the per-call ``_meta`` payload.
-Standalone connections can fall back to a configured or per-process key.
+``repl_open_session`` is the only way to obtain a worker: it returns an opaque
+session UID that every other tool must present.  There is no directory, chat or
+``_meta`` routing, so two callers in one directory keep separate interpreters.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Final, cast
 
@@ -17,21 +18,17 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, Field
 
 from python_repl_mcp import __version__
-from python_repl_mcp.config import (
-    DEFAULT_SESSION,
-    MAX_SESSION_ID_CHARS,
-    Config,
-    load_config,
-)
-from python_repl_mcp.errors import MissingSession, ReplError
+from python_repl_mcp.config import Config, load_config
+from python_repl_mcp.errors import ReplError
 from python_repl_mcp.kernel import ExecuteOutcome
-from python_repl_mcp.opencode import valid_session_id
 from python_repl_mcp.protocol import MAX_CODE_CHARS
 from python_repl_mcp.service import ReplService
 
-SESSION_META_KEY: Final = "ai.opencode/sessionID"
 DEFAULT_TIMEOUT_SECONDS: Final = 30.0
 MAX_TIMEOUT_SECONDS: Final = 600.0
+# Required string, deliberately unconstrained: every rejected value must come back
+# as the service's generic InvalidSession rather than a schema error that echoes it.
+type SessionUid = Annotated[str, Field(description="Session UID returned by repl_open_session.")]
 
 
 class ErrorInfo(BaseModel):
@@ -47,9 +44,10 @@ class ErrorInfo(BaseModel):
 
 
 class ResultModel(BaseModel):
-    """Structured tool result shared by execution and lifecycle calls."""
+    """Structured tool result shared by opening, execution and lifecycle calls."""
 
     ok: bool
+    session_uid: str | None = None
     file: str | None = None
     stdout: str = ""
     stderr: str = ""
@@ -69,33 +67,6 @@ def _service(ctx: Context) -> ReplService:
     return cast(ReplService, ctx.request_context.lifespan_context)
 
 
-def _valid_session(value: object) -> bool:
-    return isinstance(value, str) and 0 < len(value) <= MAX_SESSION_ID_CHARS
-
-
-def _session_id(ctx: Context) -> str:
-    service = _service(ctx)
-    meta = ctx.request_context.meta
-    if meta is not None:
-        values = cast("Mapping[str, object]", meta)
-        if SESSION_META_KEY in values:
-            value = values[SESSION_META_KEY]
-            if not _valid_session(value):
-                raise MissingSession(f"invalid {SESSION_META_KEY!r} metadata")
-            session_id = cast(str, value)
-            if service.pooled and not valid_session_id(session_id):
-                raise MissingSession(f"invalid {SESSION_META_KEY!r} metadata")
-            return session_id
-    if service.pooled:
-        raise MissingSession(f"pooled OpenCode requires {SESSION_META_KEY!r} metadata")
-    configured = service.session_id
-    if configured is not None:
-        if not _valid_session(configured):  # pragma: no cover - load_config validates it
-            raise MissingSession("invalid PYTHON_REPL_MCP_SESSION")
-        return configured
-    return DEFAULT_SESSION
-
-
 def _render(model: ResultModel) -> str:
     parts: list[str] = []
     if model.error is not None:
@@ -110,6 +81,10 @@ def _render(model: ResultModel) -> str:
             parts.append(model.error.traceback)
     else:
         parts.append("ok" if model.ok else "failed")
+    if model.session_uid is not None:
+        parts.append(f"session_uid: {model.session_uid}")
+        if model.workdir is not None:
+            parts.append(f"workdir: {model.workdir}")
     if model.stdout:
         parts.append(f"stdout:\n{model.stdout}")
     if model.stderr:
@@ -208,14 +183,47 @@ def create_server(config: Config | None = None) -> MCPServer:
         version=__version__,
         lifespan=lifespan,
         instructions=(
-            "Runs complete Python cells in one persistent interpreter per chat. "
-            "State survives between calls; use repl_reset for a clean interpreter "
-            "and repl_stop to release it."
+            "Runs complete Python cells in one persistent interpreter per session. "
+            "Call repl_open_session with an existing absolute directory first; it "
+            "returns the session_uid every other call must pass. State survives "
+            "between calls; use repl_reset for a clean interpreter in the same "
+            "directory and repl_stop to release the session."
         ),
     )
 
     @server.tool()
+    async def repl_open_session(
+        workdir: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=4_096,
+                description=(
+                    "Absolute path to an existing directory. The new interpreter starts there and "
+                    "relative paths in later calls resolve against it."
+                ),
+            ),
+        ],
+        ctx: Context,
+    ) -> Annotated[CallToolResult, ResultModel]:
+        """Start a ready interpreter in ``workdir`` and return its new session UID."""
+        try:
+            opened = await _service(ctx).open_session(workdir)
+        except ReplError as exc:
+            return _tool_error(exc)
+        return _result(
+            ResultModel(
+                ok=True,
+                session_uid=opened.session_uid,
+                workdir=str(opened.workdir),
+                kernel_id=opened.kernel_id,
+            ),
+            is_error=False,
+        )
+
+    @server.tool()
     async def repl_execute(
+        session_uid: SessionUid,
         code: Annotated[
             str,
             Field(
@@ -241,20 +249,22 @@ def create_server(config: Config | None = None) -> MCPServer:
     ) -> Annotated[CallToolResult, ResultModel]:
         """Run one Python cell; returns the final expression value when present."""
         try:
-            session_id = _session_id(ctx)
-            outcome = await _service(ctx).execute(session_id, code, timeout_seconds)
+            outcome = await _service(ctx).execute(session_uid, code, timeout_seconds)
         except ReplError as exc:
             return _tool_error(exc)
         return _execution_result(outcome)
 
     @server.tool()
     async def repl_run_file(
+        session_uid: SessionUid,
         file_path: Annotated[
             str,
             Field(
                 min_length=1,
                 max_length=4_096,
-                description="Python file to run; relative paths resolve against the chat's bound working directory.",
+                description=(
+                    "Python file to run; a relative path resolves against the directory the session was opened with."
+                ),
             ),
         ],
         ctx: Context,
@@ -276,30 +286,33 @@ def create_server(config: Config | None = None) -> MCPServer:
             ),
         ] = DEFAULT_TIMEOUT_SECONDS,
     ) -> Annotated[CallToolResult, ResultModel]:
-        """Run a Python file in this chat's persistent namespace; no trailing expression value is reported."""
+        """Run a Python file in the session's persistent namespace; no trailing expression value is reported."""
         try:
-            session_id = _session_id(ctx)
-            outcome = await _service(ctx).run_file(session_id, file_path, args, timeout_seconds)
+            outcome = await _service(ctx).run_file(session_uid, file_path, args, timeout_seconds)
         except ReplError as exc:
             return _tool_error(exc)
         return _execution_result(outcome)
 
     @server.tool()
-    async def repl_reset(ctx: Context) -> Annotated[CallToolResult, ResultModel]:
-        """Replace this chat's interpreter with a clean one that is ready before returning."""
+    async def repl_reset(
+        session_uid: SessionUid,
+        ctx: Context,
+    ) -> Annotated[CallToolResult, ResultModel]:
+        """Replace the session's interpreter with a clean one in the same directory."""
         try:
-            session_id = _session_id(ctx)
-            await _service(ctx).reset(session_id)
+            await _service(ctx).reset(session_uid)
         except ReplError as exc:
             return _tool_error(exc)
         return _result(ResultModel(ok=True), is_error=False)
 
     @server.tool()
-    async def repl_stop(ctx: Context) -> Annotated[CallToolResult, ResultModel]:
-        """End this chat's interpreter without starting a replacement."""
+    async def repl_stop(
+        session_uid: SessionUid,
+        ctx: Context,
+    ) -> Annotated[CallToolResult, ResultModel]:
+        """End the session's interpreter without starting a replacement."""
         try:
-            session_id = _session_id(ctx)
-            await _service(ctx).stop(session_id)
+            await _service(ctx).stop(session_uid)
         except ReplError as exc:
             return _tool_error(exc)
         return _result(ResultModel(ok=True), is_error=False)

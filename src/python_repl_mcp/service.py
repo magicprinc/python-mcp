@@ -1,9 +1,13 @@
-"""Per-chat worker slots, admission and lifecycle ownership.
+"""Explicit worker sessions: one slot per caller-supplied session UID.
 
 All state lives on one asyncio event loop.  A slot is reserved *before* any
 native resource exists, stays reserved through cleanup, and is removed only by
 object identity.  Callers borrow slots; the service owns every reset/stop it has
 accepted, so cancelling a caller cannot orphan a process.
+
+The registry is the only session selector: ``repl_open_session`` mints the UID and
+binds the requested directory, every other call must present a live UID.  There is
+no lookup by directory, chat, environment or ``_meta``.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 import shutil
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field, replace
@@ -27,8 +32,8 @@ from python_repl_mcp.errors import (
     CapacityExceeded,
     CleanupIncomplete,
     FileError,
+    InvalidSession,
     KernelStartError,
-    ReplError,
     SessionBusy,
     SessionDirectoryUnavailable,
     ShuttingDown,
@@ -36,7 +41,6 @@ from python_repl_mcp.errors import (
     StartupFailed,
 )
 from python_repl_mcp.kernel import ExecuteOutcome, Kernel
-from python_repl_mcp.opencode import OpenCode
 from python_repl_mcp.protocol import (
     MAX_ARG_CHARS,
     MAX_ARGV,
@@ -46,24 +50,75 @@ from python_repl_mcp.protocol import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_MAX_UID_ATTEMPTS = 4
+# The UID only ever indexes the slot map; a bound keeps an absurd string from
+# reaching the lookup while every rejected value gets the same generic error.
+_MAX_UID_CHARS = 512
+_CHECK_UNCONFIRMED_MESSAGE = "an earlier session directory check did not confirm exit; restart the MCP server"
 
 
-def _reject_drive_relative(file_path: str) -> None:
-    """A drive-relative path would resolve against the dispatcher, not the chat."""
-    path = Path(file_path).expanduser()
-    if os.name == "nt" and path.drive and not path.is_absolute():
-        raise FileError(f"a file path must be absolute or relative to the chat directory: {file_path}")
+def _checked_workdir(value: str) -> Path:
+    """Accept only an absolute directory the caller already named.
+
+    Shape only: this does no I/O, never expands ``~``, never makes a path
+    absolute against the dispatcher and never creates anything.  Windows
+    drive-relative (``C:work``) and root-relative (``\\work``) forms are refused
+    because they would silently resolve against the dispatcher's own drive state.
+    """
+    if not value:
+        raise SessionDirectoryUnavailable("the session directory must be a nonempty absolute path")
+    if "\0" in value:
+        raise SessionDirectoryUnavailable("the session directory contains a NUL character")
+    try:
+        path = Path(value)
+    except (OSError, ValueError) as exc:  # pragma: no cover - NUL is the only realistic case
+        raise SessionDirectoryUnavailable("the session directory is not a usable path") from exc
+    if os.name == "nt":
+        if path.drive and not path.is_absolute():
+            raise SessionDirectoryUnavailable(f"a session directory must be absolute, not drive-relative: {value}")
+        if path.root and not path.drive:
+            raise SessionDirectoryUnavailable(f"a session directory must be absolute, not root-relative: {value}")
+    if not path.is_absolute():
+        raise SessionDirectoryUnavailable(f"a session directory must be an absolute path: {value}")
+    return path
+
+
+def _reject_ambiguous_script_path(file_path: str) -> None:
+    """Refuse forms whose base directory is the dispatcher, not the session."""
+    if os.name != "nt":
+        return
+    try:
+        path = Path(file_path).expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise FileError(f"could not resolve file: {file_path}") from exc
+    if path.drive and not path.is_absolute():
+        raise FileError(f"a file path must be absolute or relative to the session directory: {file_path}")
+    if path.root and not path.drive:
+        raise FileError(f"a file path must be absolute or relative to the session directory: {file_path}")
 
 
 class SlotState(StrEnum):
     STARTING = "starting"
     READY = "ready"
+    # Only a coordinated in-place reset keeps its UID while the old worker is
+    # confirmed gone; every other closing path retires the UID.
+    RESETTING = "resetting"
     CLOSING = "closing"
+
+
+@dataclass(frozen=True, slots=True)
+class OpenedSession:
+    """What a ready open publishes; the UID is never derived from the directory."""
+
+    session_uid: str
+    workdir: Path
+    kernel_id: str
 
 
 @dataclass(slots=True)
 class _Slot:
     session_id: str
+    workdir: Path
     kernel: Kernel
     state: SlotState = SlotState.STARTING
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -88,16 +143,16 @@ class ReplService:
         self._preflights: dict[str, _Preflight] = {}
         self._closed = False
         self._tasks: set[asyncio.Task[object]] = set()
-        # File-read owners are cancelled at shutdown; lookups and lifecycle
-        # owners are joined through their own bounded deadlines.
-        self._file_readers: set[asyncio.Task[object]] = set()
-        self._lookup_abandons: set[asyncio.Event] = set()
+        # Terminable helper owners (file reads, the directory check) are
+        # cancelled at shutdown; lifecycle owners are joined through their own
+        # bounded deadlines.
+        self._helper_owners: set[asyncio.Task[object]] = set()
         self._shutdown_task: asyncio.Task[None] | None = None
-        self._directory_lookups = asyncio.Semaphore(config.max_sessions)
         self._file_reads = asyncio.Semaphore(config.max_sessions)
-        # A helper that may still be running must not be followed by another one.
-        self._lookup_blocked = False
         self._file_reads_blocked = False
+        # One directory check whose native exit was never confirmed keeps its
+        # slot and refuses later checks until the process is restarted.
+        self._directory_check_blocked = False
         # A directory can stay locked after its stop returns.  Keep only its
         # path, bounded like the slots, so one later operation can retry it.
         self._retained_spools: set[Path] = set()
@@ -110,13 +165,115 @@ class ReplService:
     def session_count(self) -> int:
         return len(self._slots)
 
-    @property
-    def session_id(self) -> str | None:
-        return self._config.session_id
+    # -- opening -----------------------------------------------------------
 
-    @property
-    def pooled(self) -> bool:
-        return self._config.opencode is not None
+    async def open_session(self, workdir: str) -> OpenedSession:
+        """Mint one UID and start a ready worker in the caller's own directory."""
+        self._check_open()
+        if self._directory_check_blocked:
+            # Fail closed: the unconfirmed check keeps its reservation and no
+            # later check may launch beside a process that may still be alive.
+            raise SessionDirectoryUnavailable(_CHECK_UNCONFIRMED_MESSAGE)
+        path = _checked_workdir(workdir)
+        session_uid = self._new_session_uid()
+        # Capacity is charged before the bounded check: the helper and the
+        # startup that follows it are both covered by this reservation.
+        slot = self._reserve(session_uid, path)
+        kernel = slot.kernel
+        check = asyncio.get_running_loop().create_task(self._check_directory(path))
+        self._track_helper_owner(check)
+        try:
+            # The helper enforces its own kill deadline; this bound keeps the tool
+            # waiter from outliving the same budget if the helper cannot settle.
+            await asyncio.wait_for(asyncio.shield(check), self._config.handshake_timeout)
+        except TimeoutError as exc:
+            # The UID was never published: keep the reservation until the check's
+            # own cleanup settles, and never start a worker afterwards.
+            self._release_after_abandoned_check(slot, kernel, check)
+            raise SessionDirectoryUnavailable("the session directory check did not finish in time") from exc
+        except asyncio.CancelledError:
+            # The caller left while the helper still ran. The reservation stays
+            # charged until that helper's own cleanup settles, and no worker may
+            # start afterwards.
+            self._release_after_abandoned_check(slot, kernel, check)
+            raise
+        except ExitUnconfirmed as exc:
+            # Never guess an exit: keep the reservation charged and fail closed
+            # instead of launching another check beside a possible process.
+            self._directory_check_blocked = True
+            raise SessionDirectoryUnavailable(_CHECK_UNCONFIRMED_MESSAGE) from exc
+        except BaseException:
+            self._abandon_open(slot, kernel)
+            raise
+        try:
+            self._check_open()
+            await self._start_kernel(slot, kernel)
+        except BaseException:
+            self._abandon_open(slot, kernel)
+            raise
+        self._arm_idle(slot)
+        return OpenedSession(session_uid=session_uid, workdir=path, kernel_id=kernel.kernel_id)
+
+    def _release_after_abandoned_check(self, slot: _Slot, kernel: Kernel, check: asyncio.Task[None]) -> None:
+        """Keep an abandoned open's reservation until its helper has settled."""
+        if check.done():
+            self._settle_abandoned_check(slot, kernel, check)
+            return
+        check.add_done_callback(lambda _: self._settle_abandoned_check(slot, kernel, check))
+
+    def _settle_abandoned_check(self, slot: _Slot, kernel: Kernel, check: asyncio.Task[None]) -> None:
+        """The single release decision once an abandoned directory check ends."""
+        if self._slots.get(slot.session_id) is not slot or slot.kernel is not kernel:
+            return
+        if kernel.start_task is not None or kernel.is_ready or kernel.is_closed:
+            # A worker or its startup cleanup owns this slot now.
+            return
+        if not check.cancelled() and isinstance(check.exception(), ExitUnconfirmed):
+            # The native exit was never confirmed: keep the slot charged and
+            # refuse later checks instead of launching beside a possible process.
+            self._directory_check_blocked = True
+            return
+        # A cancelled check has already confirmed its exit; any other result
+        # leaves no helper behind. Only then does the reservation become free.
+        self._discard_unstarted(slot, slot.generation)
+
+    async def _check_directory(self, path: Path) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._config.handshake_timeout
+        hooks = self._config.hooks
+        await fileio.require_directory(
+            path,
+            deadline,
+            before_publish=hooks.before_helper_publish if hooks is not None else None,
+            before_exit=hooks.before_helper_exit if hooks is not None else None,
+        )
+
+    def _new_session_uid(self) -> str:
+        for _ in range(_MAX_UID_ATTEMPTS):
+            candidate = secrets.token_urlsafe(16)
+            if candidate not in self._slots:
+                return candidate
+        raise StartupFailed("a unique session UID could not be minted")
+
+    def _require_session(self, session_id: str) -> _Slot:
+        # Shape and length are checked here, inside the service: the tool schema
+        # accepts any string, so an oversized value gets the same generic answer
+        # as an unknown one instead of a validation error that echoes it.
+        if not session_id or len(session_id) > _MAX_UID_CHARS:
+            raise InvalidSession()
+        slot = self._slots.get(session_id)
+        if slot is None:
+            raise InvalidSession()
+        # A kernel whose exit is already confirmed but whose slot removal is still
+        # pending must not be addressable. The one exception is an *active*
+        # coordinated reset, which keeps its UID while the old worker is
+        # replaced; a `RESETTING` slot left behind by a reset whose owner already
+        # returned is still a confirmed terminal loss. An unconfirmed cleanup
+        # keeps the kernel not-closed, so its bounded stop retry still reaches it.
+        in_place_reset = slot.state is SlotState.RESETTING and self._lifecycle_active(slot)
+        if slot.kernel.is_closed and not in_place_reset:
+            raise InvalidSession()
+        return slot
 
     # -- execution ---------------------------------------------------------
 
@@ -130,15 +287,11 @@ class ReplService:
         argv: list[str] | None = None,
         file_mode: bool = False,
         file_workdir: Path | None = None,
-        resolved_workdir: Path | None = None,
     ) -> ExecuteOutcome:
         self._check_open()
-        slot = self._slots.get(session_id)
-        if slot is None:
-            slot = self._reserve(session_id)
+        slot = self._require_session(session_id)
         generation = slot.generation
         admitted_lifecycle = slot.lifecycle
-        admitted_kernel = slot.kernel
         self._check_not_busy(slot)
         prepare: Callable[[Kernel], None] | None = None
         if file_mode:
@@ -162,36 +315,18 @@ class ReplService:
                 # A lifecycle operation was accepted after this call was admitted.
                 raise StaleWorker("a lifecycle operation replaced the worker")
             self._check_not_busy(slot)
-            if file_workdir is not None and slot.kernel.workdir not in (None, file_workdir):
-                raise StaleWorker("the worker directory changed while this file was read")
-            try:
-                await self._ensure_ready(slot, prepare, resolved_workdir=resolved_workdir)
-            except KernelStartError as exc:
-                self._discard_unstarted(slot, generation)
-                raise StartupFailed(str(exc)) from exc
-            except ProtocolError as exc:
-                self._discard_unstarted(slot, generation)
-                raise FileError("file and arguments exceed the private frame limit") from exc
-            except SessionDirectoryUnavailable, StaleWorker:
-                self._discard_unstarted(slot, generation)
-                raise
-            except asyncio.CancelledError:
-                # Only a confirmed-closed admitted kernel may be reaped.  A
-                # starting kernel is shared with later callers and must keep
-                # starting after this waiter is cancelled.
-                if admitted_kernel.is_closed:
-                    self._reap(slot, admitted_kernel)
-                if self.pooled:
-                    self._discard_unstarted(slot, generation)
-                raise
-            except ReplError:
-                self._release_closed_slot(slot, generation)
-                raise
-            if slot.generation != generation or self._lifecycle_active(slot):
-                raise StaleWorker("the worker was replaced while this call waited")
             kernel = slot.kernel
-            if slot.kernel is not kernel or slot.state is not SlotState.READY or not kernel.is_ready:
-                raise StaleWorker("the worker was replaced while this call waited")
+            if slot.state is not SlotState.READY or not kernel.is_ready:
+                # Death, timeout, expiry and uncertain cleanup retire the UID;
+                # only an explicit open may start another worker.
+                raise InvalidSession()
+            if file_workdir is not None and kernel.workdir != file_workdir:
+                raise StaleWorker("the worker directory changed while this file was read")
+            if prepare is not None:
+                try:
+                    prepare(kernel)
+                except ProtocolError as exc:
+                    raise FileError("file and arguments exceed the private frame limit") from exc
             fresh = kernel.cell_count == 0
             try:
                 outcome = await kernel.execute(
@@ -211,7 +346,7 @@ class ReplService:
             return replace(
                 outcome,
                 kernel_id=kernel.kernel_id,
-                workdir=str(kernel.workdir) if kernel.workdir is not None else None,
+                workdir=str(kernel.workdir),
             )
 
     async def run_file(
@@ -221,25 +356,17 @@ class ReplService:
         arguments: list[str],
         timeout_seconds: float,
     ) -> ExecuteOutcome:
-        """Read one script before any worker is started, then run it in the chat namespace."""
+        """Read one script, then run it in the session's bound namespace."""
         self._check_open()
+        slot = self._require_session(session_id)
         if "\0" in file_path:
             raise FileError("the file path contains a NUL character")
-        admitted = self._slots.get(session_id)
+        _reject_ambiguous_script_path(file_path)
+        workdir = slot.workdir
         preflight = self._register_preflight(session_id)
         try:
-            resolved = None
-            workdir = self._config.workdir
-            if self.pooled:
-                _reject_drive_relative(file_path)
-                bound = admitted.kernel.workdir if admitted is not None and not admitted.kernel.is_closing else None
-                if bound is None:
-                    resolved = await self._resolve_chat_workdir(session_id)
-                    workdir = resolved
-                else:
-                    workdir = bound
             path, source = await self._read_script(str(self._absolute_script_path(file_path, workdir)), workdir)
-            if admitted is not None and self._slots.get(session_id) is not admitted:
+            if self._slots.get(session_id) is not slot:
                 raise StaleWorker("the worker was stopped or replaced while the file was read")
             if len(arguments) > MAX_ARGV - 1:
                 raise FileError(f"more than {MAX_ARGV - 1} script arguments were supplied")
@@ -271,18 +398,17 @@ class ReplService:
             filename=str(path),
             argv=[str(path), *arguments],
             file_mode=True,
-            file_workdir=workdir if self.pooled else None,
-            resolved_workdir=resolved,
+            file_workdir=workdir,
         )
         return replace(outcome, file=str(path))
 
     @staticmethod
     def _absolute_script_path(file_path: str, workdir: Path) -> Path:
-        """Resolve the caller's path context in the server process, cheaply.
+        """Resolve the caller's path context against the bound session directory.
 
-        ``Path.absolute`` uses this process's per-drive current directory, which
-        is what standalone mode always did; it performs no filesystem I/O.  The
-        helper then resolves symlinks where it can be terminated.
+        Ordinary relative paths join that directory; the helper then resolves
+        symlinks where it can be terminated.  Windows drive-relative and
+        root-relative forms were already refused.
         """
         try:
             path = Path(file_path).expanduser()
@@ -303,7 +429,7 @@ class ReplService:
         except TimeoutError as exc:
             raise FileError("reading the script exceeded the file-preflight budget") from exc
         owner = loop.create_task(self._file_read(file_path, workdir, deadline))
-        self._track_file_read(owner)
+        self._track_helper_owner(owner)
         try:
             return await asyncio.wait_for(asyncio.shield(owner), max(0.0, deadline - loop.time()))
         except TimeoutError as exc:
@@ -334,48 +460,33 @@ class ReplService:
 
     async def reset(self, session_id: str) -> None:
         self._check_open()
-        if self._lookup_blocked:
-            # A replacement needs a lookup; refuse before the warm worker is retired.
-            raise SessionDirectoryUnavailable(
-                "an earlier chat-directory helper did not confirm exit; restart the MCP server"
-            )
-        slot = self._slots.get(session_id) or self._reserve(session_id)
+        slot = self._require_session(session_id)
         self._check_not_busy(slot)
         self._invalidate_preflights(session_id)
-        await asyncio.shield(self._start_lifecycle(slot, self._do_reset(slot)))
+        await asyncio.shield(self._start_lifecycle(slot, SlotState.RESETTING, self._do_reset(slot)))
 
     async def stop(self, session_id: str) -> None:
         self._check_open()
-        slot = self._slots.get(session_id)
-        if slot is not None:
-            self._check_not_busy(slot)
+        slot = self._require_session(session_id)
+        self._check_not_busy(slot)
         # Claim before the first await: overlapping stops cannot both attempt
         # the same path, and paths retained by this operation wait for the next.
         claimed = self._claim_retained_spools()
         self._invalidate_preflights(session_id)
         try:
-            if slot is None:
-                # Accepted without a worker: a read that started earlier still
-                # belongs to a chat that has now been asked to stop.
-                return
-            await asyncio.shield(self._start_lifecycle(slot, self._do_stop(slot)))
+            await asyncio.shield(self._start_lifecycle(slot, SlotState.CLOSING, self._do_stop(slot)))
         finally:
             self._drop_spools(claimed)
 
     async def _do_reset(self, slot: _Slot) -> None:
         try:
-            slot.state = SlotState.CLOSING
             slot.generation += 1
             await self._retire(slot)
             if self._closed:
                 raise ShuttingDown("the server is shutting down")
-            kernel = self._new_kernel(slot.session_id)
+            # The UID and its bound directory survive; only the worker is new.
+            kernel = self._new_kernel(slot.session_id, slot.workdir)
             slot.kernel = kernel
-            try:
-                await self._bind_workdir(slot, slot.kernel)
-            except SessionDirectoryUnavailable:
-                self._remove(slot)
-                raise
             await self._start_kernel(slot, kernel)
             self._arm_idle(slot)
         except BaseException:
@@ -391,7 +502,6 @@ class ReplService:
 
     async def _do_stop(self, slot: _Slot) -> None:
         try:
-            slot.state = SlotState.CLOSING
             slot.generation += 1
             kernel = slot.kernel
             await self._retire(slot)
@@ -428,9 +538,6 @@ class ReplService:
         task = self._shutdown_task
         if task is None:
             self._closed = True
-            # No lookup may start another helper stage after shutdown began.
-            for abandoned in self._lookup_abandons:
-                abandoned.set()
             # Termination starts synchronously, before this coroutine awaits:
             # a startup waiter that becomes runnable afterwards cannot submit.
             slots = list(self._slots.values())
@@ -457,7 +564,7 @@ class ReplService:
         known = self._claim_retained_spools()
         # Helpers are owned but terminable; cancel them so shutdown does not
         # wait for a filesystem deadline. Their cleanup confirms or reports exit.
-        for helper in [task for task in self._file_readers if not task.done()]:
+        for helper in [task for task in self._helper_owners if not task.done()]:
             helper.cancel()
         try:
             pending = [task for task in self._tasks if not task.done()]
@@ -497,8 +604,8 @@ class ReplService:
             except OSError as exc:
                 _LOGGER.warning("could not remove REPL capture directory %s (%s)", path.name, type(exc).__name__)
 
-    def _new_kernel(self, session_id: str) -> Kernel:
-        return Kernel(session_id=session_id, config=self._config, on_dead=self._kernel_lost)
+    def _new_kernel(self, session_id: str, workdir: Path) -> Kernel:
+        return Kernel(session_id=session_id, workdir=workdir, config=self._config, on_dead=self._kernel_lost)
 
     def _kernel_lost(self, kernel: Kernel) -> None:
         """An idle worker died: release its slot and spool without waiting for a call."""
@@ -508,10 +615,10 @@ class ReplService:
                     self._retire_in_background(slot, kernel)
                 return
 
-    def _reserve(self, session_id: str) -> _Slot:
+    def _reserve(self, session_id: str, workdir: Path) -> _Slot:
         if len(self._slots) >= self._config.max_sessions:
             raise CapacityExceeded(f"the server already owns {self._config.max_sessions} workers")
-        slot = _Slot(session_id=session_id, kernel=self._new_kernel(session_id))
+        slot = _Slot(session_id=session_id, workdir=workdir, kernel=self._new_kernel(session_id, workdir))
         self._slots[session_id] = slot
         return slot
 
@@ -537,134 +644,12 @@ class ReplService:
         """
         self._preflights.pop(session_id, None)
 
-    async def _ensure_ready(
-        self,
-        slot: _Slot,
-        prepare: Callable[[Kernel], None] | None = None,
-        *,
-        resolved_workdir: Path | None = None,
-    ) -> None:
-        kernel = slot.kernel
-        start = kernel.start_task
-        if kernel.is_closed or (
-            start is not None
-            and start.done()
-            and (start.cancelled() or start.exception() is not None or not kernel.is_ready)
-        ):
-            # One selection point: retire the old worker and install a clean,
-            # not-yet-started kernel; the caller prepares it exactly once.
-            await self._retire(slot)
-            self._check_open()
-            self._ensure_current(slot)
-            kernel = self._replace(slot)
-            # The retired worker's directory is no longer a valid binding.
-            resolved_workdir = None
-
-        await self._bind_workdir(slot, kernel, resolved_workdir)
-        self._ensure_current(slot)
-        if prepare is not None:
-            prepare(kernel)
-        if not kernel.is_ready:
-            start = kernel.start_task
-            if start is None:
-                await self._start_kernel(slot, kernel)
-            elif not start.done():
-                await self._await_start(slot, kernel, start)
-
-        if slot.kernel is not kernel or not kernel.is_ready:
-            raise StaleWorker("the worker was replaced while this call waited")
-        slot.state = SlotState.READY
-
-    async def _resolve_chat_workdir(self, session_id: str) -> Path:
-        opencode = self._config.opencode
-        if opencode is None:
-            return self._config.workdir
-        self._check_open()
-        if self._lookup_blocked:
-            raise SessionDirectoryUnavailable(
-                "an earlier chat-directory helper did not confirm exit; restart the MCP server"
-            )
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._config.handshake_timeout
-        abandoned = asyncio.Event()
-        # The permit wait is the caller's: a cancelled or expired call never
-        # leaves a helper queued to start later.
-        try:
-            await asyncio.wait_for(self._directory_lookups.acquire(), max(0.0, deadline - loop.time()))
-        except TimeoutError as exc:
-            raise SessionDirectoryUnavailable("the chat-directory lookup did not start in time") from exc
-        lookup = loop.create_task(self._lookup(opencode, session_id, deadline, abandoned))
-        self._lookup_abandons.add(abandoned)
-        lookup.add_done_callback(lambda _: self._lookup_abandons.discard(abandoned))
-        self._track(lookup)
-        # Ownership transferred: a leaving caller stops waiting, not the cleanup.
-        try:
-            return await asyncio.wait_for(asyncio.shield(lookup), max(0.0, deadline - loop.time()))
-        except TimeoutError as exc:
-            abandoned.set()
-            raise SessionDirectoryUnavailable("the chat-directory lookup did not finish in time") from exc
-        except asyncio.CancelledError:
-            abandoned.set()
-            raise
-
-    async def _lookup(
-        self,
-        opencode: OpenCode,
-        session_id: str,
-        deadline: float,
-        abandoned: asyncio.Event,
-    ) -> Path:
-        try:
-            self._check_open()
-            if self._lookup_blocked:
-                raise SessionDirectoryUnavailable(
-                    "an earlier chat-directory helper did not confirm exit; restart the MCP server"
-                )
-            hooks = self._config.hooks
-            before = hooks.before_helper_publish if hooks is not None else None
-            try:
-                return await opencode.workdir(
-                    session_id,
-                    self._config.workdir,
-                    deadline=deadline,
-                    abandoned=abandoned,
-                    before_publish=before,
-                )
-            except ExitUnconfirmed:
-                # Fail closed: never launch another helper beside one that may
-                # still be alive. Warm chats keep working; new ones need a restart.
-                self._lookup_blocked = True
-                raise SessionDirectoryUnavailable(
-                    "an earlier chat-directory helper did not confirm exit; restart the MCP server"
-                ) from None
-        finally:
-            self._directory_lookups.release()
-
-    async def _bind_workdir(self, slot: _Slot, kernel: Kernel, resolved: Path | None = None) -> None:
-        if kernel.workdir is not None:
-            return
-        workdir = resolved or await self._resolve_chat_workdir(slot.session_id)
-        self._check_open()
-        if self._slots.get(slot.session_id) is not slot or slot.kernel is not kernel or kernel.is_closing:
-            raise StaleWorker("the worker was replaced while its chat directory was resolved")
-        kernel.workdir = workdir
-
-    def _replace(self, slot: _Slot) -> Kernel:
-        self._check_open()
-        self._cancel_idle(slot)
-        if self.pooled and slot.kernel.workdir is not None:
-            self._invalidate_preflights(slot.session_id)
-        kernel = self._new_kernel(slot.session_id)
-        slot.kernel = kernel
-        return kernel
-
     async def _start_kernel(self, slot: _Slot, kernel: Kernel) -> None:
         if self._slots.get(slot.session_id) is not slot:
             raise StaleWorker("the worker was replaced while this call waited")
         slot.state = SlotState.STARTING
         task = kernel.ensure_started()
         self._track(task)
-        task.add_done_callback(lambda _: self._arm_started(slot, kernel))
         await self._await_start(slot, kernel, task)
         if not kernel.is_ready:
             slot.state = SlotState.CLOSING
@@ -706,19 +691,6 @@ class ReplService:
             if not background and not kernel.is_closed:
                 self._retire_in_background(slot, kernel)
 
-    def _release_closed_slot(self, slot: _Slot, generation: int) -> None:
-        """Release capacity after a failed start whose rollback confirmed exit."""
-        if self._slots.get(slot.session_id) is not slot or slot.generation != generation:
-            return
-        if self._lifecycle_active(slot):
-            return
-        kernel = slot.kernel
-        if not kernel.is_closed:
-            # An unconfirmed tree still owns its slot and capture directory.
-            return
-        self._queue_retired_spool(kernel)
-        self._remove(slot)
-
     def _retire_in_background(self, slot: _Slot, kernel: Kernel) -> None:
         slot.state = SlotState.CLOSING
         if self._slots.get(slot.session_id) is not slot or slot.kernel is not kernel:
@@ -726,14 +698,41 @@ class ReplService:
         task = kernel.close()
         self._track(task)
         task.add_done_callback(lambda _: self._reap(slot, kernel, background=True))
+        self._release_on_late_rollback(slot, kernel)
 
     def _retire_failed_start(self, slot: _Slot, kernel: Kernel) -> None:
-        """Release a lazily-created slot once its failed start has rolled back."""
+        """Release an unpublished slot once its failed start has rolled back."""
         if self._slots.get(slot.session_id) is not slot or slot.kernel is not kernel:
             return
         task = kernel.close()
         self._track(task)
         task.add_done_callback(lambda _: self._remove_failed_start(slot, kernel))
+        self._release_on_late_rollback(slot, kernel)
+
+    def _release_on_late_rollback(self, slot: _Slot, kernel: Kernel) -> None:
+        """Release capacity if the spawn owner settles after cleanup timed out.
+
+        ``Kernel.close`` raises ``CleanupIncomplete`` when a spawn is still in
+        flight, which keeps the slot as uncertain; the spawn's own rollback is
+        the later confirmed exit, so its completion must re-evaluate the slot
+        instead of leaking it for the process lifetime.
+        """
+        spawn = kernel.start_task
+        if spawn is None or spawn.done():
+            return
+        spawn.add_done_callback(lambda _: self._remove_failed_start(slot, kernel))
+
+    def _abandon_open(self, slot: _Slot, kernel: Kernel) -> None:
+        """Retire an unpublished worker without ever returning its UID."""
+        if self._slots.get(slot.session_id) is not slot or slot.kernel is not kernel:
+            return
+        if kernel.start_task is None:
+            self._discard_unstarted(slot, slot.generation)
+        elif kernel.is_closed:
+            self._queue_retired_spool(kernel)
+            self._remove(slot)
+        else:
+            self._retire_in_background(slot, kernel)
 
     def _remove_failed_start(self, slot: _Slot, kernel: Kernel) -> None:
         if (
@@ -750,7 +749,14 @@ class ReplService:
         if retired is not None:
             self._retain_spool(retired)
 
-    def _start_lifecycle(self, slot: _Slot, operation: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+    def _start_lifecycle(
+        self,
+        slot: _Slot,
+        state: SlotState,
+        operation: Coroutine[Any, Any, None],
+    ) -> asyncio.Task[None]:
+        """Publish the lifecycle owner and its state together, with no await between."""
+        slot.state = state
         task = asyncio.get_running_loop().create_task(operation)
         slot.lifecycle = task
         self._track(task)
@@ -766,32 +772,26 @@ class ReplService:
 
         task.add_done_callback(_done)
 
-    def _track_file_read(self, task: asyncio.Task[object]) -> None:
-        """Track a terminable file-read owner; shutdown cancels it."""
-        self._file_readers.add(task)
-        task.add_done_callback(self._file_readers.discard)
+    def _track_helper_owner(self, task: asyncio.Task[object]) -> None:
+        """Track a terminable helper owner; shutdown cancels it."""
+        self._helper_owners.add(task)
+        task.add_done_callback(self._helper_owners.discard)
         self._track(task)
 
     def _check_open(self) -> None:
         if self._closed:
             raise ShuttingDown("the server is shutting down")
 
-    def _ensure_current(self, slot: _Slot) -> None:
-        if self._slots.get(slot.session_id) is not slot:
-            raise StaleWorker("the worker was replaced while this call waited")
-        if self._lifecycle_active(slot):
-            raise StaleWorker("a lifecycle operation replaced the worker")
-
     def _check_not_busy(self, slot: _Slot) -> None:
         if self._lifecycle_active(slot):
-            raise SessionBusy("a lifecycle operation is in progress for this chat")
+            raise SessionBusy("a lifecycle operation is in progress for this session")
 
     @staticmethod
     def _lifecycle_active(slot: _Slot) -> bool:
         return slot.lifecycle is not None and not slot.lifecycle.done()
 
     def _discard_unstarted(self, slot: _Slot, generation: int) -> None:
-        """Drop a current unstarted slot after preparation rejected the request."""
+        """Drop a current slot that never obtained a native worker tree."""
         kernel = slot.kernel
         if self._slots.get(slot.session_id) is not slot or slot.generation != generation:
             return
@@ -851,16 +851,10 @@ class ReplService:
             finally:
                 self._drop_spools(claimed)
 
-        self._start_lifecycle(slot, operation())
-
-    def _arm_started(self, slot: _Slot, kernel: Kernel) -> None:
-        """Arm TTL after a service-owned start even if its waiter was cancelled."""
-        if self._slots.get(slot.session_id) is slot and slot.kernel is kernel and kernel.is_ready:
-            self._arm_idle(slot)
+        self._start_lifecycle(slot, SlotState.CLOSING, operation())
 
     def _remove(self, slot: _Slot) -> None:
         self._cancel_idle(slot)
         if self._slots.get(slot.session_id) is slot:
             del self._slots[slot.session_id]
-            if self.pooled and slot.kernel.workdir is not None:
-                self._invalidate_preflights(slot.session_id)
+            self._invalidate_preflights(slot.session_id)

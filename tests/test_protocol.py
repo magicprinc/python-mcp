@@ -129,7 +129,7 @@ def test_reply_ok_and_error_are_consistent() -> None:
 
 @pytest.mark.anyio
 async def test_unsolicited_reply_is_a_protocol_failure(tmp_path: Path) -> None:
-    kernel = Kernel(session_id="s", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="s", workdir=tmp_path, config=Config())
     kernel._ready_done = True
     loop = asyncio.get_running_loop()
     future: asyncio.Future[object] = loop.create_future()
@@ -144,21 +144,21 @@ async def test_unsolicited_reply_is_a_protocol_failure(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_pre_ready_garbage_fails_closed(tmp_path: Path) -> None:
-    kernel = Kernel(session_id="s", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="s", workdir=tmp_path, config=Config())
     kernel.handle_pipe_data(1, b"noise-before-ready\n")
     assert kernel.is_closing
 
 
 @pytest.mark.anyio
 async def test_reply_before_ready_fails_closed(tmp_path: Path) -> None:
-    kernel = Kernel(session_id="s", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="s", workdir=tmp_path, config=Config())
     kernel.handle_pipe_data(1, encode_frame(Reply(id=0, ok=True, result=None)))
     assert kernel.is_closing
 
 
 @pytest.mark.anyio
 async def test_wrong_id_settles_once_and_closes(tmp_path: Path) -> None:
-    kernel = Kernel(session_id="s", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="s", workdir=tmp_path, config=Config())
     kernel._ready_done = True
     loop = asyncio.get_running_loop()
     future: asyncio.Future[object] = loop.create_future()
@@ -175,7 +175,7 @@ async def test_wrong_id_settles_once_and_closes(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_duplicate_reply_closes_the_worker(tmp_path: Path) -> None:
-    kernel = Kernel(session_id="s", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="s", workdir=tmp_path, config=Config())
     kernel._ready_done = True
     loop = asyncio.get_running_loop()
     future: asyncio.Future[object] = loop.create_future()
@@ -191,7 +191,7 @@ async def test_duplicate_reply_closes_the_worker(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_truncated_eof_is_a_protocol_failure(tmp_path: Path) -> None:
-    kernel = Kernel(session_id="s", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="s", workdir=tmp_path, config=Config())
     kernel._ready_done = True
     loop = asyncio.get_running_loop()
     future: asyncio.Future[object] = loop.create_future()
@@ -208,7 +208,7 @@ async def test_truncated_eof_is_a_protocol_failure(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_completed_cell_reclaims_its_spool_and_keeps_the_worker(tmp_path: Path) -> None:
-    kernel = Kernel(session_id="s", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="s", workdir=tmp_path, config=Config())
     await kernel.ensure_started()
     try:
         first = await kernel.execute("import sys; print('hello')", 10, fresh=True)
@@ -225,7 +225,7 @@ async def test_completed_cell_reclaims_its_spool_and_keeps_the_worker(tmp_path: 
 
 @pytest.mark.anyio
 async def test_force_release_is_a_final_synchronous_sweep(tmp_path: Path) -> None:
-    kernel = Kernel(session_id="s", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="s", workdir=tmp_path, config=Config())
     await kernel.ensure_started()
     pid = kernel.pid
     tempdir = kernel._tempdir
@@ -240,7 +240,7 @@ async def test_force_release_is_a_final_synchronous_sweep(tmp_path: Path) -> Non
 
 @pytest.mark.anyio
 async def test_close_ignores_a_completed_startup_failure(tmp_path: Path) -> None:
-    kernel = Kernel(session_id="s", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="s", workdir=tmp_path, config=Config())
 
     async def failed_startup() -> None:
         raise CleanupIncomplete("rollback could not be confirmed")

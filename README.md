@@ -12,68 +12,82 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/magicprinc/python-mcp/badge)](https://scorecard.dev/viewer/?uri=github.com/magicprinc/python-mcp)
 
 A Windows MCP stdio server that keeps **one persistent CPython interpreter per
-OpenCode chat**. State, imports and helpers survive between tool calls.
-Connecting to the server does not start a worker.
+explicit session**. State, imports and helpers survive between tool calls that
+name the same session. Connecting to the server does not start a worker:
+`repl_open_session` starts one and returns the opaque `session_uid` that every
+other tool must pass.
 
-For another agent, start with [HANDOFF.md](HANDOFF.md): install, OpenCode
-configuration, tool rules and known limits. The
-[local completion plan](docs/completion-plan.md) tracks the remaining fixes
-and acceptance on OpenCode, DSH and Command Code.
+This page describes the **0.3.0** explicit-session API. The candidate is
+vetted locally before publication. [HANDOFF.md](HANDOFF.md) and
+[HANDOFF-test-report.md](HANDOFF-test-report.md) are historical 0.2.6-era
+evidence and document the removed per-chat routing.
 
 ## Tools
 
 | Tool | Purpose |
 |---|---|
-| `repl_execute(code, timeout_seconds=30)` | Run one complete Python cell; returns `stdout`, `stderr`, the final value, and a structured error report. |
-| `repl_run_file(file_path, args=[], timeout_seconds=30)` | Run a `.py` file in the same persistent namespace with `__file__` and `sys.argv`; useful for AtlaWire workflows and scripts that save plots to disk. |
-| `repl_reset()` | End the chat's interpreter and wait for a clean replacement to be ready. |
-| `repl_stop()` | End the chat's interpreter without replacement. |
+| `repl_open_session(workdir)` | Start a ready interpreter in an existing absolute directory; returns `session_uid`, `workdir` and `kernel_id`. |
+| `repl_execute(session_uid, code, timeout_seconds=30)` | Run one complete Python cell in that session; returns `stdout`, `stderr`, the final value, and a structured error report. |
+| `repl_run_file(session_uid, file_path, args=[], timeout_seconds=30)` | Run a `.py` file in the same persistent namespace with `__file__` and `sys.argv`; relative paths resolve against the directory the session was opened with. |
+| `repl_reset(session_uid)` | Replace that session's interpreter with a clean one; the UID and bound directory stay the same. |
+| `repl_stop(session_uid)` | End that session's interpreter; the UID becomes invalid. |
 
-Standalone session resolution: OpenCode's `_meta["ai.opencode/sessionID"]` when present;
-otherwise `PYTHON_REPL_MCP_SESSION`; otherwise the per-process `"default"` key.
-There is no session tool argument. On a host without per-call metadata,
-run one server process per chat to isolate state. An environment variable is
-fixed for the lifetime of a process and cannot distinguish chats sharing it.
+## Session model
+
+One stdio flow works for every host; no host metadata is required.
+
+1. Call `repl_open_session` with an existing absolute directory. Each call mints
+   a new 128-bit `secrets.token_urlsafe(16)` UID and starts a ready worker with
+   that directory as its cwd. Two opens of the same absolute folder are two
+   independent interpreters with the same cwd, never one shared worker.
+2. Keep the UID in the chat's own context and pass it as `session_uid` to every
+   later call. There is no chat key, `_meta` field, environment variable,
+   default session or "pick a chat" argument; the UID is the only selector.
+3. `repl_reset` keeps the UID and the bound directory but replaces the kernel,
+   so the namespace is clean and relative paths keep resolving the same way.
+4. `repl_stop` retires the UID once the worker exit is confirmed. Idle expiry,
+   a cell timeout, worker death and a fatal protocol fault also retire it.
+5. An empty, unknown, stopped or expired UID gets the same tool error:
+   `InvalidSession: Open a session with repl_open_session first.` The reply never
+   echoes the UID.
+6. If the chat loses the UID (compaction, restart), open a new session for a
+   clean interpreter. The server writes no UID files and no host environment
+   variable holds one.
+7. A UID is valid only while its stdio dispatcher process lives. If the host
+   restarts the dispatcher, old UIDs are invalid. A host that keeps one
+   dispatcher alive across a chat restart keeps old UIDs valid until stop, idle
+   expiry or worker loss; the client should still discard handles and open anew.
+8. A dispatcher owns at most 16 live sessions by default; `repl_stop` frees a
+   slot. `PYTHON_REPL_MCP_IDLE_TIMEOUT` sets the idle window in seconds
+   (default `1800`); `0` explicitly disables idle expiry. The window starts as
+   soon as a worker is ready, even before its first cell. Rejected calls do
+   not extend it, and an executing cell is not idle.
 
 ## Requirements
 
 - Windows 10/11, CPython 3.14.x (verified on 3.14.10), and `uv`.
 - Use the interpreter or venv that launches the server; its site-packages are available to executed cells. User-site imports are available only when enabled.
-- Optional `PYTHON_REPL_MCP_SESSION` for hosts that do not send OpenCode
-  metadata.
+- Optional `PYTHON_REPL_MCP_IDLE_TIMEOUT`, in seconds: default `1800`, `0` disables.
 
 ## Install and run
 
-`uv` is the standard installer. The published package is `python-repl-mcp`:
+For candidate testing, install the local **0.3.0 wheel** in a disposable
+environment. Published `0.2.6` artifacts use the previous per-chat API.
 
 ```powershell
-uv venv --python 3.14 .venv
-uv pip install --python .\.venv\Scripts\python.exe python-repl-mcp
-.\.venv\Scripts\python.exe -P -m python_repl_mcp.server
+uv venv --python C:\Z\python\python.exe <candidate-venv>
+uv pip install --python <candidate-venv>\Scripts\python.exe <candidate-wheel>
 ```
 
-Without a package index, the wheel attached to a GitHub release installs the same way:
+See [native host acceptance](docs/host-compatibility.md) for the DSH and
+Command Code smoke tests. The dispatcher and its workers use the interpreter
+selected in the host entry.
 
-```powershell
-uv pip install https://github.com/magicprinc/python-mcp/releases/download/v0.2.6/python_repl_mcp-0.2.6-py3-none-any.whl
-```
-
-From a checkout of this repository, install the source tree with `-e`:
-
-```powershell
-uv venv --python 3.14 .venv
-uv pip install --python .\.venv\Scripts\python.exe -e .
-.\.venv\Scripts\python.exe -P -m python_repl_mcp.server
-```
-
-On this machine the local agents share `C:\Z\py\.venv`; install the wheel
-there with `uv pip install --python C:\Z\py\.venv\Scripts\python.exe <wheel>`.
-The dispatcher and workers then use that venv's site-packages for cells.
-
-Configure OpenCode to launch the interpreter used to install the package. Replace
-the example path with its absolute path. The server speaks MCP over stdin/stdout
-only. Verified against OpenCode v2.4.2's
-`mcp.servers.<name>` shape:
+Configure the host to launch the interpreter used to install the package. Replace
+the example paths with their absolute values. The server speaks MCP over
+stdin/stdout only. OpenCode v2.4.2 uses the `mcp.servers.<name>` shape; keep the
+entry `disabled: true` and connect it explicitly so no dispatcher starts when a
+project opens:
 
 ```json
 {
@@ -82,85 +96,28 @@ only. Verified against OpenCode v2.4.2's
       "python-repl": {
         "type": "local",
         "protocol": "2026-07-28",
-        "command": ["D:/work/my-project/.venv/Scripts/python.exe", "-P", "-m", "python_repl_mcp.server"],
+        "pool": true,
+        "disabled": true,
+        "command": ["<candidate-venv>/Scripts/python.exe", "-P", "-B", "-m", "python_repl_mcp.server"],
         "environment": {
-          "PYTHON_REPL_MCP_WORKDIR": "D:/work/my-project"
-        }
+          "PYTHONNOUSERSITE": "1"
+        },
+        "cwd": "<dispatcher-directory>"
       }
     }
   }
 }
 ```
 
-For calls made on behalf of a chat, OpenCode supplies
-`_meta["ai.opencode/sessionID"]`. A host that starts a separate server for each
-chat can use the `"default"` key without setting `PYTHON_REPL_MCP_SESSION`.
+Keep `disabled: true` and connect the registered entry when the project needs
+Python: `POST /api/experimental/mcp/python-repl/connect` for that location. Until
+Connect, the `python-repl` tools are absent from the agent catalog. With
+`pool: true` and identical entries, connected locations share one dispatcher
+process; each chat still opens its own UID-addressed session, so no metadata or
+per-chat process is needed.
 
-In standalone mode, `PYTHON_REPL_MCP_WORKDIR` selects the working directory for executed cells
-(defaults to the server's current directory). The server's `PYTHONPATH` is
-prepended with the installed package path for the worker; the worker uses the
-server interpreter and its site-packages, with user-site enabled only when the
-environment allows it.
-
-### Share one server across OpenCode projects
-
-For a local authenticated OpenCode 2.4.3 service, use the same entry, command,
-environment and absolute `cwd` in each project. With `pool: true` and identical
-entries, connected locations share **one** dispatcher process; each chat still
-gets its own worker on first use. The verified setup uses OpenCode's
-[runtime API](https://opencode.ai/docs/api): register `python-repl` in each
-location with `PUT /api/experimental/mcp/python-repl`, wrapping the following
-entry in `{"config": ...}`.
-
-```json
-{
-  "type": "local",
-  "protocol": "2026-07-28",
-  "pool": true,
-  "disabled": true,
-  "codemode": false,
-  "cwd": "D:/repl-dispatcher",
-  "command": ["D:/repl-dispatcher/.venv/Scripts/python.exe", "-P", "-B", "-m", "python_repl_mcp.server"],
-  "environment": {
-    "PYTHONNOUSERSITE": "1",
-    "PYTHON_REPL_MCP_OPENCODE_SERVER": "http://127.0.0.1:4321",
-    "PYTHON_REPL_MCP_OPENCODE_CLI": "C:/path/to/native/opencode.exe"
-  }
-}
-```
-
-Use `"auto"` for the desktop background service: the native CLI discovers the
-running service, so the dispatcher does not depend on an ephemeral port after a
-restart. For an explicit endpoint, use the actual loopback address of the
-owning service; that mode requires the dispatcher to inherit the service's
-`OPENCODE_PASSWORD`. In both modes the credential is excluded from the worker
-environment. Keep `disabled: true` and connect the registered entry when the
-project needs Python: `POST /api/experimental/mcp/python-repl/connect` for that
-location. This avoids starting the dispatcher at project open; until Connect,
-the `python-repl` tools are absent from the agent catalog, so tell the agent to
-use them only after the explicit connection.
-
-```json
-{
-  "environment": {
-    "PYTHONNOUSERSITE": "1",
-    "PYTHON_REPL_MCP_OPENCODE_SERVER": "auto",
-    "PYTHON_REPL_MCP_OPENCODE_CLI": "C:/path/to/native/opencode.exe"
-  }
-}
-```
-
-In pooled mode each request needs OpenCode's chat metadata. The first
-execution (or explicit reset) binds the worker to the chat directory returned
-by OpenCode. That binding also governs relative `repl_run_file` paths until the
-worker is replaced, even if a cell calls `os.chdir()`. A drive-relative path
-such as `C:script.py` is rejected as ambiguous; use a path relative to the chat
-directory or a fully qualified one. A failed lookup returns
-`SessionDirectoryUnavailable`. `repl_stop()` ends only the calling chat's
-worker; disconnect the MCP entry only when you intend to close the connection.
-If a directory helper cannot confirm its own exit after termination, further
-pooled lookups are refused until the MCP server restarts; running chats and
-`repl_stop()` keep working, while new chats and `repl_reset()` are refused.
+DSH and Command Code call the same five tools over stdio and need no metadata
+field. The agent itself carries the returned UID between turns.
 
 ## Behaviour and limits
 
@@ -170,29 +127,33 @@ pooled lookups are refused until the MCP server restarts; running chats and
 - `repl_execute` returns the final expression's `result` as a bounded repr.
   `result_type` names the value's type, `result_json` carries the parsed JSON
   value when the result is JSON-serialisable, and `result_truncated` marks a
-  capped repr. `kernel_id` identifies the worker; `workdir` is the chat's bound
-  directory. These fields are optional and appear only when meaningful.
-- `repl_run_file` resolves relative paths against the worker's bound workdir and
-  restores the previous `__file__`/`sys.argv` after the script. File and argument
-  size are checked before a worker starts, with a private frame cap of 2 MiB
+  capped repr. `kernel_id` identifies the worker; `workdir` is the session's
+  bound directory. `repl_open_session` also returns the `session_uid`. These
+  fields are optional and appear only when meaningful.
+- The interpreter starts in the session's bound directory; an intentional
+  `os.chdir()` changes its cwd for subsequent cells. `repl_run_file`
+  resolves an ordinary relative path against the bound directory and rejects a
+  Windows drive-relative (`C:script.py`) or root-relative path as ambiguous. It
+  restores the previous `__file__`/`sys.argv` after the script. File and
+  argument size are checked before dispatch, with a private frame cap of 2 MiB
   including overhead. The read runs in a short-lived isolated interpreter under
-  the 15 s startup budget; expiry is a `FileError` and starts no worker. Files
-  written by a script (for example a matplotlib PNG) remain on disk and can be
-  opened by the host's browser.
+  the 15 s startup budget; expiry is a `FileError`. Files written by a script
+  (for example a matplotlib PNG) remain on disk.
 - `stdout`/`stderr` are captured per cell, bounded to 16,384 characters each;
   `truncated` reports a cut snapshot, and `capture_complete=false` reports
   unavailable output or unconfirmed cleanup of an interrupted cell. Worker stdio
   is UTF-8. Disk use by a surviving child process is not capped.
-- After idle exit or a fatal idle protocol error, the server frees the slot
-  once it confirms the worker tree has exited. A capture directory that was
-  locked at that moment is retried once by the next `repl_stop` (even for an
-  absent chat) or by normal shutdown; a still-locked or overflow path is
-  logged and dropped.
+- After idle exit, a timeout or a fatal protocol error, the server frees the slot
+  once it confirms the worker tree has exited, and the old UID is invalid. A
+  capture directory that was locked at that moment is retried once by the next
+  acknowledged `repl_stop` (of any live session) or by normal shutdown; a
+  still-locked path is logged and dropped.
 - An uncaught Python exception is a normal execution report; it does not kill
-  the interpreter. `os._exit()` kills the worker; the next call starts clean.
-- A timeout terminates the whole worker process tree (Windows Job Object) and
-  loses in-memory state.
-- At most 16 chats are owned at once; release one with `repl_stop`.
+  the interpreter. `os._exit()` kills the worker and retires the UID; open a new
+  session for a clean interpreter.
+- A timeout terminates the whole worker process tree (Windows Job Object), loses
+  in-memory state and retires the UID.
+- At most 16 sessions are owned at once; release one with `repl_stop`.
 - Worker startup hooks must be quiet on stdout. Noisy startup output fails
   closed.
 

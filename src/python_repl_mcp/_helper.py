@@ -1,10 +1,10 @@
 """Bounded one-shot helper processes.
 
-Both the OpenCode directory lookup and the ``repl_run_file`` preflight need the
-same Windows-safe pattern: launch a fixed executable without a shell, cap its
-output, keep an absolute deadline, and prove that the child exited before the
-caller releases its admission permit.  Only the argv and the error mapping
-differ, so the mechanism lives here once.
+The session-directory check and the ``repl_run_file`` preflight need the same
+Windows-safe pattern: launch a fixed executable without a shell, cap its output,
+keep an absolute deadline, and prove that the child exited before the caller
+releases its admission permit.  Only the argv and the error mapping differ, so
+the mechanism lives here once.
 """
 
 from __future__ import annotations

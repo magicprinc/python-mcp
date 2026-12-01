@@ -6,6 +6,8 @@ are not exceptions and keep ``isError=false``.
 
 from __future__ import annotations
 
+from typing import Final
+
 
 class ReplError(Exception):
     """A tool-level failure: reported with ``isError=true``."""
@@ -19,8 +21,16 @@ class ReplError(Exception):
             self.code = code
 
 
-class MissingSession(ReplError):
-    code = "MissingSession"
+INVALID_SESSION_MESSAGE: Final = "Open a session with repl_open_session first."
+
+
+class InvalidSession(ReplError):
+    """Empty, unknown, stopped or expired UID; the message never echoes it."""
+
+    code = "InvalidSession"
+
+    def __init__(self) -> None:
+        super().__init__(INVALID_SESSION_MESSAGE)
 
 
 class SessionDirectoryUnavailable(ReplError):

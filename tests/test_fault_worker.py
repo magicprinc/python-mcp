@@ -105,7 +105,7 @@ async def start_fault_worker(tmp_path: Path, source: str) -> tuple[Kernel, subpr
     os.makedirs(tmp_path, exist_ok=True)
     script = tmp_path / "fault_worker.py"
     script.write_text(source, encoding="utf-8")
-    kernel = Kernel(session_id="fault", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="fault", workdir=tmp_path, config=Config())
     kernel._tempdir = tmp_path / "spool"
     kernel._tempdir.mkdir()
     loop = asyncio.get_running_loop()
@@ -154,7 +154,7 @@ async def test_truncated_eof_fault_worker_is_a_protocol_failure(tmp_path: Path) 
 async def test_duplicate_ready_fails_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     script = tmp_path / "duplicate_ready.py"
     script.write_text(DUPLICATE_READY, encoding="utf-8")
-    kernel = Kernel(session_id="fault", config=Config(workdir=tmp_path))
+    kernel = Kernel(session_id="fault", workdir=tmp_path, config=Config())
     kernel._tempdir = tmp_path / "spool"
     kernel._tempdir.mkdir()
     loop = asyncio.get_running_loop()

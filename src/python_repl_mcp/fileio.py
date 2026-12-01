@@ -1,8 +1,9 @@
-"""Bounded, terminable script read for ``repl_run_file`` preflight.
+"""Bounded, terminable filesystem helpers for admission and file preflight.
 
-The service validates sizes and UTF-8 *after* this read, before any worker is
-started.  Resolution and reading run in one isolated interpreter so a stalled
-filesystem can be terminated; the file never executes there.
+``repl_open_session`` proves the requested directory in an isolated interpreter so
+a stalled filesystem cannot hold the dispatcher open.  ``repl_run_file`` resolves
+and reads one script the same way; the file never executes there.  The service
+validates the requested path shape before either helper starts.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from python_repl_mcp._helper import (
     base_environment,
     run_helper,
 )
-from python_repl_mcp.errors import FileError
+from python_repl_mcp.errors import FileError, SessionDirectoryUnavailable
 from python_repl_mcp.protocol import MAX_FRAME_BYTES
 
 # ``data`` is capped with one extra byte; three BOM bytes may precede the code.
@@ -29,9 +30,11 @@ FILE_BYTES_LIMIT: Final = MAX_FRAME_BYTES + 3
 # The reply body adds the resolved path to the script bytes.
 _OUTPUT_LIMIT: Final = FILE_BYTES_LIMIT + 32 * 1024
 _EXIT_SECONDS: Final = 5.0
-# A stable local launch directory: the chat directory may be renamed while a
+# A stable local launch directory: the session directory may be renamed while a
 # warm worker keeps its namespace, and the script path is already absolute.
 _LAUNCH_DIRECTORY: Final = Path(__file__).resolve().parent
+_CHECK_CODE: Final = "import os, sys\nraise SystemExit(0 if os.path.isdir(sys.argv[1]) else 3)\n"
+_CHECK_OUTPUT_LIMIT: Final = 1024
 _READ_CODE: Final = """
 import os, sys
 try:
@@ -63,6 +66,39 @@ except BaseException:
 def _python() -> str:
     # The base interpreter avoids a venv redirector child for a short read.
     return getattr(sys, "_base_executable", sys.executable)
+
+
+async def require_directory(
+    path: Path,
+    deadline: float,
+    before_publish: BeforePublish | None = None,
+    before_exit: BeforeExit | None = None,
+) -> None:
+    """Prove in one bounded child that ``path`` is an existing directory.
+
+    The child's cwd is the dispatcher package, never the directory it checks, so
+    the answer cannot depend on the directory already being usable as a cwd.
+    """
+    argv = [_python(), "-I", "-S", "-B", "-c", _CHECK_CODE, str(path)]
+    try:
+        status, _ = await run_helper(
+            argv,
+            cwd=_LAUNCH_DIRECTORY,
+            env=base_environment(),
+            deadline=deadline,
+            max_output=_CHECK_OUTPUT_LIMIT,
+            exit_seconds=_EXIT_SECONDS,
+            before_publish=before_publish,
+            before_exit=before_exit,
+        )
+    except HelperTimeout as exc:
+        raise SessionDirectoryUnavailable("the session directory check exceeded its budget") from exc
+    except HelperOutput as exc:
+        raise SessionDirectoryUnavailable("the session directory check produced unexpected output") from exc
+    except HelperFailed as exc:
+        raise SessionDirectoryUnavailable("the session directory check did not report a usable result") from exc
+    if status != 0:
+        raise SessionDirectoryUnavailable(f"the session directory is not an existing directory: {path}")
 
 
 async def read_script(
