@@ -1,5 +1,7 @@
 # python-repl-mcp
 
+[![CI](https://github.com/magicprinc/python-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/magicprinc/python-mcp/actions/workflows/ci.yml)
+
 A Windows MCP stdio server that keeps **one persistent CPython interpreter per
 OpenCode chat**. State, imports and helpers survive between tool calls.
 Connecting to the server does not start a worker.

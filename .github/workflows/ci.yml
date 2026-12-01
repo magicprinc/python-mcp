@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.10"
+          enable-cache: true
+
+      - name: Create CPython 3.14 environment
+        run: |
+          uv python install 3.14
+          uv venv --python 3.14 .venv
+          uv pip install --python .venv\Scripts\python.exe -e ".[dev]" matplotlib
+
+      - name: Unit and E2E tests
+        env:
+          PYTHONNOUSERSITE: "1"
+          PYTHONUTF8: "1"
+        # AtlaWire is an unpublished local package; its E2E workflow is covered
+        # in the internal profile. The public suite runs everything else.
+        run: .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider -W error::pytest.PytestUnraisableExceptionWarning -k "not e09"
+
+      - name: Static checks
+        run: |
+          .venv\Scripts\python.exe -m ruff check src tests
+          .venv\Scripts\python.exe -m ruff format --check src tests
+          .venv\Scripts\python.exe -m pyright
+          .venv\Scripts\python.exe -m mypy src
+          .venv\Scripts\python.exe -m bandit -q -c pyproject.toml -r src
+
+      - name: Build wheel
+        run: uv build --wheel
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-repl-mcp-wheel
+          path: dist/*.whl
+          if-no-files-found: error
