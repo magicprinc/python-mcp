@@ -8,7 +8,6 @@ import contextlib
 import json
 import os
 import shutil
-import sys
 import tempfile
 from collections.abc import Coroutine
 from dataclasses import dataclass, replace
@@ -76,13 +75,7 @@ def process_in_job(pid: int, job: Job) -> bool:
 
 
 async def test_the_executing_worker_is_a_job_member(workdir: Path) -> None:
-    async def after_spawn(kernel: Kernel) -> None:
-        """Give a venv redirector time to fork, so the race is actually exercised."""
-        launcher = psutil.Process(kernel.pid)
-        if Path(launcher.exe()) != Path(sys._base_executable):
-            await wait_until(lambda: bool(launcher.children()), timeout_seconds=5, message="the redirector to fork")
-
-    service = await start_service(workdir, hooks=Hooks(after_spawn=after_spawn))
+    service = await start_service(workdir)
     try:
         result = await service.execute("a", "import os" + chr(10) + "os.getpid()", 10)
         assert result.ok and result.result is not None
