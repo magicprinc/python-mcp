@@ -42,11 +42,25 @@ fixed for the lifetime of a process and cannot distinguish chats sharing it.
 
 ## Install and run
 
-`uv` is the standard installer.
+`uv` is the standard installer. The published package is `python-repl-mcp`:
 
 ```powershell
 uv venv --python 3.14 .venv
-uv pip install --python .\.venv\Scripts\python.exe .
+uv pip install --python .\.venv\Scripts\python.exe python-repl-mcp
+.\.venv\Scripts\python.exe -P -m python_repl_mcp.server
+```
+
+Without a package index, the wheel attached to a GitHub release installs the same way:
+
+```powershell
+uv pip install https://github.com/magicprinc/python-mcp/releases/download/v0.2.5/python_repl_mcp-0.2.5-py3-none-any.whl
+```
+
+From a checkout of this repository, install the source tree with `-e`:
+
+```powershell
+uv venv --python 3.14 .venv
+uv pip install --python .\.venv\Scripts\python.exe -e .
 .\.venv\Scripts\python.exe -P -m python_repl_mcp.server
 ```
 

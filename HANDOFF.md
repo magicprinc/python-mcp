@@ -353,3 +353,13 @@ does not repeat the test suite.
 git tag v0.2.5
 git push origin v0.2.5
 ```
+
+The package is published as `python-repl-mcp`:
+
+```powershell
+uv pip install --python C:\Z\py\.venv\Scripts\python.exe python-repl-mcp
+```
+
+`v0.2.5` was published from tag `v0.2.5` by the `Release` workflow. Installing from a
+GitHub release asset works too:
+`https://github.com/magicprinc/python-mcp/releases/download/v0.2.5/python_repl_mcp-0.2.5-py3-none-any.whl`.
