@@ -302,3 +302,25 @@ working; outside contributors go through a reviewed pull request.
 
 Every action in every workflow is pinned to a full commit SHA. Update a pin by
 accepting the matching Dependabot pull request instead of editing the SHA by hand.
+
+### SonarQube Cloud
+
+Project `magicprinc_python-mcp` in organization `magicprinc`, free plan for open source.
+It uses **automatic analysis**: no workflow step, no token, no secret. Every push to
+`main` and every pull request is analysed by Sonar's own infrastructure.
+
+`.sonarcloud.properties` scopes the analysis (`sonar.sources=src`, `sonar.tests=tests`) so
+test helpers are not counted as production code. Automatic analysis cannot report coverage;
+that needs CI-based analysis with a `SONAR_TOKEN`, which is a deliberate trade-off, not an
+omission.
+
+Standing findings and why they are not defects:
+
+- `launcher.py` "command injection via command-line argument": `argv` comes from the parent
+  server that spawned the isolated launcher, never from a request; the child argv is fixed.
+- `opencode.py` "HTTP is insecure": the endpoint is constrained by regex to a loopback
+  address with a validated port.
+- `service.py` "re-raise `CancelledError`": `close()` deliberately keeps waiting on the
+  shielded shutdown owner and re-raises once the native exits are confirmed.
+- `pyproject.toml` "no lock file": dependencies are resolved from `pyproject.toml` by
+  design; `mcp` is pinned exactly and `pydantic` is range-bounded.
